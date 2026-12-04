@@ -142,6 +142,8 @@ from .latent_mixture import (
     LatentRoutingContext,
     MultiScaleLatentMixture,
 )
+from .head_open import OpenCodaHead, compute_free_energy, compute_loop_uncertainty, compute_normalized_entropy
+from .loop import SharedConvStepPrivateBN, SharedLoopBlock, StepFiLM, StepPrivateBN, UnsharedLoopBlock
 
 __all__ = (
     "AIFI",
@@ -266,4 +268,13 @@ __all__ = (
     "LatentRouter",
     "LatentRoutingContext",
     "MultiScaleLatentMixture",
+    "OpenCodaHead",
+    "SharedConvStepPrivateBN",
+    "SharedLoopBlock",
+    "StepFiLM",
+    "StepPrivateBN",
+    "UnsharedLoopBlock",
+    "compute_free_energy",
+    "compute_loop_uncertainty",
+    "compute_normalized_entropy",
 )

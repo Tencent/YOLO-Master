@@ -30,7 +30,10 @@ from ultralytics.nn.modules import (
     ELAN1,
     OBB,
     OBB26,
+    OpenCodaHead,
     PSA,
+    SharedLoopBlock,
+    UnsharedLoopBlock,
     SPP,
     SPPELAN,
     SPPF,
@@ -674,6 +677,68 @@ class DetectionModel(BaseModel):
         """Initialize the loss criterion for the DetectionModel."""
         native = E2ELoss(self) if getattr(self, "end2end", False) else v8DetectionLoss(self)
         return build_composite_criterion(self, native)
+
+
+class LoopDetectionModel(DetectionModel):
+    """YOLO-Master-Loop weight-shared single-frame recurrent open-set detection model.
+
+    Extends :class:`DetectionModel` non-invasively to support:
+    - ``SharedLoopBlock`` + ``OpenCodaHead`` stride inference and bias initialization;
+    - ``OpenLoopLoss`` criterion with configurable ``obj_neg_mode`` (``loop_geo`` / ``ema_soft`` / ``bce``);
+    - Test-time compute scaling via :meth:`set_loop_steps`;
+    - Trainer epoch warmup injection via :meth:`set_epoch_progress`.
+    """
+
+    def __init__(
+        self,
+        cfg="ultralytics/cfg/models/loop/yolo_master_loop_s.yaml",
+        ch=3,
+        nc=None,
+        verbose=True,
+        obj_neg_mode: str = "loop_geo",
+    ):
+        """Initialize LoopDetectionModel and compute pyramid strides for OpenCodaHead."""
+        self._obj_neg_mode = obj_neg_mode
+        super().__init__(cfg=cfg, ch=ch, nc=nc, verbose=False)
+        m = self.model[-1]
+        if isinstance(m, OpenCodaHead):
+            s = 256
+            self.model.eval()
+            m.training = True
+            with torch.no_grad():
+                out = self.forward(torch.zeros(1, ch, s, s))
+            m.stride = torch.tensor([s / x.shape[-2] for x in out["feats"]])
+            self.stride = m.stride
+            self.model.train()
+            m.bias_init()
+        if verbose:
+            self.info()
+            LOGGER.info("")
+
+    def get_loop_block(self) -> SharedLoopBlock | UnsharedLoopBlock | None:
+        """Return the ``SharedLoopBlock`` or ``UnsharedLoopBlock`` module if present in ``self.model``."""
+        for m in self.model:
+            if isinstance(m, (SharedLoopBlock, UnsharedLoopBlock)):
+                return m
+        return None
+
+    def set_loop_steps(self, num_steps: int) -> None:
+        """Override the number of recurrent refinement steps ``K`` (for test-time scaling)."""
+        loop_block = self.get_loop_block()
+        if loop_block is not None:
+            loop_block.num_steps = max(1, int(num_steps))
+
+    def set_epoch_progress(self, epoch: int, epochs: int) -> None:
+        """Propagate normalized epoch progress to ``OpenLoopLoss`` for warmup gating."""
+        crit = getattr(self, "criterion", None)
+        if crit is not None and hasattr(crit, "set_epoch_progress"):
+            crit.set_epoch_progress(epoch, epochs)
+
+    def init_criterion(self):
+        """Initialize ``OpenLoopLoss`` criterion for YOLO-Master-Loop."""
+        from ultralytics.utils.loss_open_loop import OpenLoopLoss
+
+        return OpenLoopLoss(self, obj_neg_mode=self._obj_neg_mode)
 
 
 class OBBModel(DetectionModel):
@@ -2505,6 +2570,16 @@ def parse_model(d, ch, verbose=True):
                     m.legacy = legacy
         elif m is SemanticSegment:
             args.append([ch[x] for x in f])  # nc, ch tuple
+        elif m in (SharedLoopBlock, UnsharedLoopBlock):
+            in_ch = [ch[x] for x in f] if isinstance(f, list) else ch[f]
+            c2 = [int(args[0])] * len(in_ch)
+            args.append(in_ch)
+        elif m is OpenCodaHead:
+            in_ch = [ch[x] for x in f] if isinstance(f, list) else ch[f]
+            if isinstance(in_ch, int):
+                in_ch = [in_ch]
+            args.append(in_ch)
+            c2 = in_ch
         elif m is v10Detect:
             args.append([ch[x] for x in f])
         elif m is ImagePoolingAttn:
