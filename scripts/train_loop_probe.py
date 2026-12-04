@@ -1,0 +1,367 @@
+"""DDP training & Go/No-Go diagnostic probe script for YOLO-Master-Loop on 2xA800 nodes.
+
+Runs ``LoopDetectionModel`` with Ultralytics' native detection dataloader and logs:
+1. All 6 loss components (``box, cls, obj, mono, open, proto``) + ``mean_drift`` + ``tau``.
+2. ``Known / Unknown / BG`` mean Agnostic Objectness ``O^(K)`` (Agnostic Obj health check).
+3. OWOD metrics (``U-Recall``, ``A-OSE``, ``WI``) on ``val2017_open`` (20 Known + 60 Unknown).
+4. Gate 2 AUROC / FPR@95TPR comparing ``U_unk`` (with ``delta_E`` damping) against
+   static energy ``E^(K)`` and static confidence ``1 - max p^(K)``.
+
+Example (launch in parallel on two 2xA800 nodes):
+    # Node 1: Loop-GeoConsistency (primary)
+    torchrun --nproc_per_node=2 scripts/train_loop_probe.py \\
+        --data /data/voc_coco_t1/voc_coco_t1.yaml \\
+        --obj-neg-mode loop_geo --num-steps 2 --epochs 100 --batch 128 \\
+        --save-dir runs/loop_probe/loop_geo_k2
+
+    # Node 2: EMA-Soft (PROB-style ablation)
+    torchrun --nproc_per_node=2 scripts/train_loop_probe.py \\
+        --data /data/voc_coco_t1/voc_coco_t1.yaml \\
+        --obj-neg-mode ema_soft --num-steps 2 --epochs 100 --batch 128 \\
+        --save-dir runs/loop_probe/ema_soft_k2
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.distributed as dist
+from torch.nn.parallel import DistributedDataParallel as DDP
+
+from ultralytics.cfg import get_cfg
+from ultralytics.data.build import build_dataloader, build_yolo_dataset
+from ultralytics.data.utils import check_det_dataset
+from ultralytics.nn.tasks import LoopDetectionModel
+from ultralytics.utils.metrics_open import compute_auroc_fpr95, compute_obj_health_stats, compute_owod_metrics
+from ultralytics.utils.ops import xywh2xyxy
+
+
+def _setup_ddp() -> tuple[int, int, int, torch.device]:
+    """Initialize DDP if launched via ``torchrun``; otherwise run single-GPU/CPU."""
+    if "RANK" in os.environ and "WORLD_SIZE" in os.environ:
+        rank = int(os.environ["RANK"])
+        local_rank = int(os.environ["LOCAL_RANK"])
+        world_size = int(os.environ["WORLD_SIZE"])
+        backend = "nccl" if torch.cuda.is_available() else "gloo"
+        dist.init_process_group(backend=backend)
+        if torch.cuda.is_available():
+            torch.cuda.set_device(local_rank)
+            device = torch.device(f"cuda:{local_rank}")
+        else:
+            device = torch.device("cpu")
+        return rank, local_rank, world_size, device
+    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    return 0, 0, 1, device
+
+
+def _cleanup_ddp(world_size: int) -> None:
+    """Destroy DDP process group cleanly."""
+    if world_size > 1 and dist.is_initialized():
+        dist.destroy_process_group()
+
+
+def _unwrap(model: torch.nn.Module) -> LoopDetectionModel:
+    """Return underlying ``LoopDetectionModel`` from DDP wrapper."""
+    return model.module if isinstance(model, DDP) else model
+
+
+def _load_open_gt_boxes(label_path: Path, imgsz: int) -> tuple[np.ndarray, np.ndarray]:
+    """Load Known (0..19) and Unknown (20) GT boxes in ``xyxy`` pixel coordinates."""
+    known, unk = [], []
+    if label_path.exists():
+        for raw in label_path.read_text(encoding="utf-8").splitlines():
+            parts = raw.strip().split()
+            if len(parts) < 5:
+                continue
+            cls_id = int(float(parts[0]))
+            cx, cy, w, h = (float(v) * imgsz for v in parts[1:5])
+            box = [cx - 0.5 * w, cy - 0.5 * h, cx + 0.5 * w, cy + 0.5 * h]
+            if cls_id < 20:
+                known.append(box)
+            else:
+                unk.append(box)
+    k_arr = np.asarray(known, dtype=np.float32).reshape(-1, 4) if known else np.zeros((0, 4), dtype=np.float32)
+    u_arr = np.asarray(unk, dtype=np.float32).reshape(-1, 4) if unk else np.zeros((0, 4), dtype=np.float32)
+    return k_arr, u_arr
+
+
+def _pairwise_iou_np(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Compute pairwise IoU between ``[N, 4]`` and ``[M, 4]`` xyxy boxes."""
+    if len(a) == 0 or len(b) == 0:
+        return np.zeros((len(a), len(b)), dtype=np.float32)
+    x1 = np.maximum(a[:, None, 0], b[None, :, 0])
+    y1 = np.maximum(a[:, None, 1], b[None, :, 1])
+    x2 = np.minimum(a[:, None, 2], b[None, :, 2])
+    y2 = np.minimum(a[:, None, 3], b[None, :, 3])
+    inter = np.maximum(0.0, x2 - x1) * np.maximum(0.0, y2 - y1)
+    area_a = np.maximum(0.0, a[:, 2] - a[:, 0]) * np.maximum(0.0, a[:, 3] - a[:, 1])
+    area_b = np.maximum(0.0, b[:, 2] - b[:, 0]) * np.maximum(0.0, b[:, 3] - b[:, 1])
+    return inter / np.maximum(area_a[:, None] + area_b[None, :] - inter, 1e-7)
+
+
+@torch.no_grad()
+def evaluate_open_probe(
+    model: LoopDetectionModel,
+    val_loader,
+    open_labels_dir: Path,
+    device: torch.device,
+    imgsz: int,
+    max_batches: int = 40,
+    known_conf_thresh: float = 0.25,
+    unk_score_thresh: float = 0.25,
+) -> dict[str, float]:
+    """Run fast open-set & Gate 2 uncertainty diagnostic probe on ``val2017_open``."""
+    model.eval()
+    owod_preds: list[dict[str, np.ndarray]] = []
+    owod_gts: list[dict[str, np.ndarray]] = []
+
+    all_obj, all_k_mask, all_u_mask, all_bg_mask = [], [], [], []
+    all_u_unk, all_e_k, all_stat_conf, all_ood_label = [], [], [], []
+
+    for b_idx, batch in enumerate(val_loader):
+        if b_idx >= max_batches:
+            break
+        imgs = batch["img"].to(device, non_blocking=True).float() / 255.0
+        out = model(imgs)
+        bs = imgs.shape[0]
+        im_files = batch.get("im_file", [])
+
+        dbox_xyxy = xywh2xyxy(out["dbox"].transpose(1, 2))  # [B, N, 4]
+        cls_probs = torch.sigmoid(out["sim_last"])  # [B, N, Nc]
+        max_p = cls_probs.max(dim=-1).values  # [B, N]
+        obj_k = out["obj_last"]  # [B, N]
+        u_unk = out["U_unk"]  # [B, N]
+        e_k = out["E_K"]  # [B, N]
+
+        for i in range(bs):
+            stem = Path(im_files[i]).stem if i < len(im_files) else f"{b_idx}_{i}"
+            g_known, g_unk = _load_open_gt_boxes(open_labels_dir / f"{stem}.txt", imgsz=imgsz)
+
+            boxes_i = dbox_xyxy[i].cpu().numpy()
+            max_p_i = max_p[i].cpu().numpy()
+            obj_i = obj_k[i].cpu().numpy()
+            u_unk_i = u_unk[i].cpu().numpy()
+            e_k_i = e_k[i].cpu().numpy()
+
+            # Subsample top-200 foreground candidates by objectness for fast probe diagnostics
+            top_idx = np.argsort(-obj_i)[:200]
+            cand_boxes = boxes_i[top_idx]
+            cand_obj = obj_i[top_idx]
+            cand_max_p = max_p_i[top_idx]
+            cand_u_unk = u_unk_i[top_idx]
+            cand_e_k = e_k_i[top_idx]
+
+            iou_k = _pairwise_iou_np(cand_boxes, g_known).max(axis=1) if len(g_known) > 0 else np.zeros(len(top_idx))
+            iou_u = _pairwise_iou_np(cand_boxes, g_unk).max(axis=1) if len(g_unk) > 0 else np.zeros(len(top_idx))
+
+            k_mask = iou_k >= 0.5
+            u_mask = (~k_mask) & (iou_u >= 0.5)
+            bg_mask = (iou_k < 0.1) & (iou_u < 0.1)
+
+            all_obj.append(cand_obj)
+            all_k_mask.append(k_mask)
+            all_u_mask.append(u_mask)
+            all_bg_mask.append(bg_mask)
+
+            # Gate 2 OOD separation among foreground proposals (Known vs Unknown)
+            fg_eval = k_mask | u_mask
+            if fg_eval.any():
+                all_u_unk.append(cand_u_unk[fg_eval])
+                all_e_k.append(cand_e_k[fg_eval])
+                all_stat_conf.append(1.0 - cand_max_p[fg_eval])
+                all_ood_label.append(u_mask[fg_eval].astype(np.int32))
+
+            p_known = cand_boxes[(cand_obj * cand_max_p) >= known_conf_thresh]
+            p_unk = cand_boxes[cand_u_unk >= unk_score_thresh]
+            owod_preds.append({"known_boxes": p_known, "unknown_boxes": p_unk})
+            owod_gts.append({"known_boxes": g_known, "unknown_boxes": g_unk})
+
+    metrics: dict[str, float] = {}
+    metrics.update(compute_owod_metrics(owod_preds, owod_gts, iou_thresh=0.5))
+
+    if all_obj:
+        metrics.update(
+            compute_obj_health_stats(
+                np.concatenate(all_obj),
+                np.concatenate(all_k_mask),
+                np.concatenate(all_u_mask),
+                np.concatenate(all_bg_mask),
+            )
+        )
+    if all_ood_label:
+        labels = np.concatenate(all_ood_label)
+        m_u_unk = compute_auroc_fpr95(np.concatenate(all_u_unk), labels)
+        m_e_k = compute_auroc_fpr95(np.concatenate(all_e_k), labels)
+        m_conf = compute_auroc_fpr95(np.concatenate(all_stat_conf), labels)
+        metrics["auroc_u_unk"] = m_u_unk["auroc"]
+        metrics["fpr95_u_unk"] = m_u_unk["fpr95"]
+        metrics["auroc_static_energy"] = m_e_k["auroc"]
+        metrics["auroc_static_conf"] = m_conf["auroc"]
+        metrics["auroc_gain_vs_energy"] = m_u_unk["auroc"] - m_e_k["auroc"]
+
+    model.train()
+    return metrics
+
+
+def main() -> None:
+    """CLI entrypoint for YOLO-Master-Loop DDP probe training."""
+    parser = argparse.ArgumentParser(description="Train and probe YOLO-Master-Loop on VOC-COCO Task-1.")
+    parser.add_argument("--cfg", type=str, default="ultralytics/cfg/models/loop/yolo_master_loop_s.yaml")
+    parser.add_argument("--data", type=str, required=True, help="Path to voc_coco_t1.yaml.")
+    parser.add_argument("--obj-neg-mode", type=str, default="loop_geo", choices=["loop_geo", "ema_soft", "bce"])
+    parser.add_argument("--num-steps", type=int, default=2, help="Loop steps K (1 for B1, 2 for Ours-F).")
+    parser.add_argument("--epochs", type=int, default=100)
+    parser.add_argument("--batch", type=int, default=128, help="Global batch size across all GPUs.")
+    parser.add_argument("--imgsz", type=int, default=640)
+    parser.add_argument("--workers", type=int, default=8)
+    parser.add_argument("--lr0", type=float, default=1e-3)
+    parser.add_argument("--weight-decay", type=float, default=5e-4)
+    parser.add_argument("--eval-interval", type=int, default=10)
+    parser.add_argument("--amp-dtype", type=str, default="bf16", choices=["bf16", "fp16", "fp32"])
+    parser.add_argument("--save-dir", type=Path, default=Path("runs/loop_probe/default"))
+    args = parser.parse_args()
+
+    rank, local_rank, world_size, device = _setup_ddp()
+    is_main = rank == 0
+    if is_main:
+        args.save_dir.mkdir(parents=True, exist_ok=True)
+
+    data_dict = check_det_dataset(args.data)
+    nc = int(data_dict["nc"])
+    hyp = get_cfg()
+    hyp.imgsz = args.imgsz
+
+    per_gpu_batch = max(1, args.batch // world_size)
+    train_dataset = build_yolo_dataset(
+        cfg=hyp, img_path=data_dict["train"], batch=per_gpu_batch, data=data_dict, mode="train", rect=False, stride=32
+    )
+    train_loader = build_dataloader(
+        train_dataset, batch=per_gpu_batch, workers=args.workers, shuffle=True, rank=rank
+    )
+
+    val_loader = None
+    open_labels_dir = Path(data_dict.get("path", Path(args.data).parent)) / data_dict.get(
+        "val_open_labels", "labels/val2017_open"
+    )
+    if is_main:
+        val_dataset = build_yolo_dataset(
+            cfg=hyp, img_path=data_dict["val"], batch=per_gpu_batch, data=data_dict, mode="val", rect=False, stride=32
+        )
+        val_loader = build_dataloader(val_dataset, batch=per_gpu_batch, workers=args.workers, shuffle=False, rank=-1)
+
+    model = LoopDetectionModel(args.cfg, nc=nc, verbose=is_main, obj_neg_mode=args.obj_neg_mode).to(device)
+    model.set_loop_steps(args.num_steps)
+    model.args = hyp
+    model.criterion = model.init_criterion()
+
+    if world_size > 1:
+        ddp_model: torch.nn.Module = DDP(
+            model,
+            device_ids=[local_rank] if device.type == "cuda" else None,
+            find_unused_parameters=True,
+        )
+    else:
+        ddp_model = model
+
+    optimizer = torch.optim.AdamW(ddp_model.parameters(), lr=args.lr0, weight_decay=args.weight_decay)
+    use_amp = device.type == "cuda" and args.amp_dtype != "fp32"
+    amp_dtype = torch.bfloat16 if args.amp_dtype == "bf16" else torch.float16
+    scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda" and args.amp_dtype == "fp16"))
+
+    log_file = args.save_dir / "probe_metrics.jsonl"
+
+    for epoch in range(args.epochs):
+        t0 = time.time()
+        raw_model = _unwrap(ddp_model)
+        raw_model.set_epoch_progress(epoch, args.epochs)
+        ddp_model.train()
+
+        if world_size > 1 and hasattr(train_loader, "sampler") and hasattr(train_loader.sampler, "set_epoch"):
+            train_loader.sampler.set_epoch(epoch)
+
+        # Linear 3-epoch warmup -> cosine decay to 0.01 * lr0
+        if epoch < 3:
+            lr = args.lr0 * float(epoch + 1) / 3.0
+        else:
+            progress = float(epoch - 3) / float(max(args.epochs - 3, 1))
+            lr = args.lr0 * (0.01 + 0.99 * 0.5 * (1.0 + math.cos(math.pi * progress)))
+        for pg in optimizer.param_groups:
+            pg["lr"] = lr
+
+        running_items = torch.zeros(6, device=device)
+        n_steps = 0
+
+        for batch in train_loader:
+            batch["img"] = batch["img"].to(device, non_blocking=True).float() / 255.0
+            optimizer.zero_grad(set_to_none=True)
+
+            with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+                preds = ddp_model(batch["img"])
+                loss, loss_items = raw_model.criterion(preds, batch)
+
+            scaler.scale(loss).backward()
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(ddp_model.parameters(), max_norm=10.0)
+            scaler.step(optimizer)
+            scaler.update()
+
+            running_items += loss_items.to(device)
+            n_steps += 1
+
+        avg_items = (running_items / max(n_steps, 1)).cpu().tolist()
+        dt = time.time() - t0
+
+        if is_main:
+            diag = getattr(raw_model.criterion, "last_diagnostics", {})
+            record = {
+                "epoch": epoch + 1,
+                "lr": lr,
+                "time_s": round(dt, 1),
+                "loss_box": avg_items[0],
+                "loss_cls": avg_items[1],
+                "loss_obj": avg_items[2],
+                "loss_mono": avg_items[3],
+                "loss_open": avg_items[4],
+                "loss_proto": avg_items[5],
+                **diag,
+            }
+
+            if val_loader is not None and ((epoch + 1) % args.eval_interval == 0 or (epoch + 1) == args.epochs):
+                val_metrics = evaluate_open_probe(
+                    raw_model, val_loader, open_labels_dir=open_labels_dir, device=device, imgsz=args.imgsz
+                )
+                record.update({f"val_{k}": v for k, v in val_metrics.items()})
+                ckpt_path = args.save_dir / f"epoch_{epoch + 1:03d}.pt"
+                torch.save({"epoch": epoch + 1, "model": raw_model.state_dict(), "args": vars(args)}, ckpt_path)
+
+            with log_file.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(record) + "\n")
+            print(
+                f"[Epoch {epoch + 1:03d}/{args.epochs}] lr={lr:.2e} t={dt:.1f}s "
+                f"box={avg_items[0]:.3f} cls={avg_items[1]:.3f} obj={avg_items[2]:.3f} "
+                f"mono={avg_items[3]:.3f} open={avg_items[4]:.3f} proto={avg_items[5]:.3f} "
+                f"drift={diag.get('mean_drift', 0.0):.4f} tau={diag.get('tau', 0.0):.2f} "
+                f"unk_mined={int(diag.get('pseudo_unk_count', 0))}"
+            )
+            if "val_u_recall" in record:
+                print(
+                    f"  [Val Probe] U-Recall={record['val_u_recall']:.4f} A-OSE={record['val_a_ose']:.0f} "
+                    f"Obj(K/U/BG)={record.get('val_known_obj_mean', 0):.3f}/"
+                    f"{record.get('val_unknown_obj_mean', 0):.3f}/{record.get('val_bg_obj_mean', 0):.3f} "
+                    f"AUROC(U_unk={record.get('val_auroc_u_unk', 0):.4f}, "
+                    f"E_K={record.get('val_auroc_static_energy', 0):.4f}, "
+                    f"gain={record.get('val_auroc_gain_vs_energy', 0):+.4f})"
+                )
+
+    _cleanup_ddp(world_size)
+
+
+if __name__ == "__main__":
+    main()
