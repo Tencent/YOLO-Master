@@ -1,4 +1,8 @@
-# XcodeGen spec for the YOLO-Master iOS app.
+# XcodeGen spec for the iOS app, YOLO-Master Edge.
+# The app's NAME is YOLO-Master Edge (CFBundleDisplayName / CFBundleName below, and the
+# texts in App/). The project, target and bundle identifier keep "YOLOMasterIOS": they
+# are not shown to users, and a new bundle identifier would be a new app to App Store
+# Connect and TestFlight.
 #   brew install xcodegen && cd ios && xcodegen   ->  YOLOMasterIOS.xcodeproj
 # The inference backend is the SAME YOLOMasterKit the macOS CLI/GUI use, pulled
 # as a local Swift package from ../mac.
@@ -15,6 +19,9 @@ targets:
     type: application
     platform: iOS
     sources:
+      # App also holds en.lproj, zh-Hans.lproj and zh-Hant.lproj (InfoPlist.strings: the
+      # two permission prompts in each language). XcodeGen makes one localized resource
+      # of them; en.lproj is the base the other two hang on and must stay.
       - App
       # group (NOT folder reference): members are individual files, so Xcode's
       # coremlc compiles each .mlpackage into a bundle-root .mlmodelc
@@ -31,26 +38,100 @@ targets:
         type: folder
         buildPhase: resources
         optional: true
+      # Privacy manifest: declares the one required-reason API the app uses
+      # (UserDefaults, through @AppStorage). NOT optional - App Store Connect
+      # rejects an upload without it, so xcodegen must fail if it goes missing.
+      - path: PrivacyInfo.xcprivacy
+        buildPhase: resources
     dependencies:
       - package: YOLOMaster
         product: YOLOMasterKit
+    # Debug builds stay lenient (AppIcon.icon and Models are optional above, so
+    # a fresh clone still generates and runs). A Release build is what gets
+    # archived and uploaded: it must carry the inputs that are NOT in git, and
+    # a silent build without them is how an icon-less app reaches App Store
+    # Connect. Fail loudly instead.
+    preBuildScripts:
+      - name: Release inputs guard
+        basedOnDependencyAnalysis: false
+        script: |
+          [ "${CONFIGURATION}" = "Release" ] || exit 0
+          fail=0
+          if [ ! -d "${SRCROOT}/AppIcon.icon" ]; then
+            echo "error: ios/AppIcon.icon is missing. A Release build needs the app icon (Icon Composer package); it is not in git."
+            fail=1
+          fi
+          if [ -z "$(find "${SRCROOT}/Models" -maxdepth 1 \( -name '*.mlpackage' -o -name '*.mlmodelc' \) -print 2>/dev/null | head -n 1)" ]; then
+            echo "error: ios/Models/ holds no Core ML model. See ios/README.md for where the models come from."
+            fail=1
+          fi
+          exit "${fail}"
     info:
       path: App/Info.plist
       properties:
-        CFBundleDisplayName: YOLO-Master
-        CFBundleName: YOLO-Master
-        CFBundleShortVersionString: "1.1.0"   # marketing version (matches the About card)
-        CFBundleVersion: "1"                    # build number - MUST increment every upload
+        CFBundleDisplayName: YOLO-Master Edge   # the name under the icon and in system prompts
+        CFBundleName: YOLO-Master Edge
+        CFBundleShortVersionString: "1.2.1"   # marketing version (the About card reads it from the bundle). 1.1.0 was the TestFlight beta of 2026-08-26 and the device builds up to 2026-11-16; 1.2.0 (1) is the TestFlight build of 2026-11-17; 1.2.1 adds the two Chinese languages and carries the fixes found in that beta
+        CFBundleVersion: "1"                    # build number - MUST increment every upload of the same version; a new version starts at 1 again (1.1.0: 1 = the TestFlight build, 2 = the device builds, the "1.1.0 build 2" of the notes; 1.2.0: 1 = the TestFlight build)
+        # Xcode's General tab shows these three as Version, Build and App Category. Set them
+        # HERE: the project and Info.plist are generated, so a value typed into Xcode is gone
+        # at the next `xcodegen`. The category on the store page is chosen in App Store Connect.
+        LSApplicationCategoryType: public.app-category.developer-tools
+        # The languages the app has. Its text is translated in code (App/Translations.swift,
+        # switched in Settings while the app runs), which iOS cannot see, so they are
+        # declared here: this is what makes iOS show its own screens inside the app (alerts,
+        # the photo picker) in Chinese on a Chinese device, offer the app under
+        # Settings > Language, and what the store page lists. The two permission prompts
+        # below are translated in App/<language>.lproj/InfoPlist.strings; keep their
+        # English text there and here the same.
+        CFBundleLocalizations: [en, zh-Hans, zh-Hant]
         ITSAppUsesNonExemptEncryption: false    # only HTTPS/system crypto -> skips the export-compliance prompt
         UILaunchScreen: {}
         NSCameraUsageDescription: "Live object detection uses the camera."
-        NSPhotoLibraryUsageDescription: "Reads photo names for the batch detection gallery."
+        # No NSPhotoLibraryUsageDescription on purpose: photos arrive through the
+        # system picker, which needs no library permission. Only saving needs one
+        # (add-only). Do not call PHPhotoLibrary with .readWrite without restoring
+        # that key - iOS kills the app on a permission request with no usage string.
+        # That includes performChanges with NO creation request in it (an empty
+        # block): PhotoKit treats it as read-write. It crashed every launch once.
         NSPhotoLibraryAddUsageDescription: "Saves captured detection frames to your photo library."
+        # iPhone: upright only. iPad: all four, which is what makes the app a resizable,
+        # full-screen-capable iPad app (an iPad app that leaves an orientation out, or an
+        # iPhone-only app, runs in the system's compatibility window). The camera follows
+        # the interface there (CameraController.followsInterface).
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        "UISupportedInterfaceOrientations~ipad":
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        # Core ML packages are DIRECTORIES. iOS presents a directory as one selectable
+        # document only when a package type is declared for its extension; without these
+        # the custom-model importer in Settings could not select a .mlpackage or .mlmodelc
+        # (Files showed them as folders). Imported, not exported: the types are Apple's.
+        UTImportedTypeDeclarations:
+          - UTTypeIdentifier: com.apple.coreml.mlpackage
+            UTTypeDescription: Core ML Model Package
+            UTTypeConformsTo: [com.apple.package, public.composite-content]
+            UTTypeTagSpecification:
+              public.filename-extension: [mlpackage]
+          - UTTypeIdentifier: com.apple.coreml.mlmodelc
+            UTTypeDescription: Compiled Core ML Model
+            UTTypeConformsTo: [com.apple.package, public.composite-content]
+            UTTypeTagSpecification:
+              public.filename-extension: [mlmodelc]
+          - UTTypeIdentifier: com.apple.coreml.model
+            UTTypeDescription: Core ML Model
+            UTTypeConformsTo: [public.data]
+            UTTypeTagSpecification:
+              public.filename-extension: [mlmodel]
     settings:
       base:
-        TARGETED_DEVICE_FAMILY: "1"
+        TARGETED_DEVICE_FAMILY: "1,2"           # iPhone and iPad (universal)
         SWIFT_VERSION: "5.9"
         CODE_SIGN_STYLE: Automatic
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        # the Release inputs guard above reads paths under SRCROOT that are not
+        # declared script inputs; a sandboxed script would see them as missing
+        ENABLE_USER_SCRIPT_SANDBOXING: "NO"
         # set your team for device deploys:  DEVELOPMENT_TEAM: XXXXXXXXXX

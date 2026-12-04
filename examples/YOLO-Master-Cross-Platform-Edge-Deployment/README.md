@@ -2,7 +2,7 @@
 
 <img alt="Docker" src="https://img.shields.io/badge/Docker-yolomaster--api-2496ED.svg?logo=docker&logoColor=white"> <img alt="C++" src="https://img.shields.io/badge/C++-17-blue.svg?style=flat&logo=c%2B%2B"> <img alt="Onnx-runtime" src="https://img.shields.io/badge/OnnxRuntime-717272.svg?logo=Onnx&logoColor=white"> <img alt="NCNN" src="https://img.shields.io/badge/NCNN-Tencent-blue.svg"> <img alt="MNN" src="https://img.shields.io/badge/MNN-Alibaba-orange.svg"> <img alt="TensorRT" src="https://img.shields.io/badge/TensorRT-NVIDIA-76B900.svg"> <img alt="Core ML" src="https://img.shields.io/badge/CoreML-Apple-black.svg">  <img alt="Linux" src="https://img.shields.io/badge/Linux-FCC624.svg?logo=linux&logoColor=black"> <img alt="Windows" src="https://img.shields.io/badge/Windows-0078D6.svg?logo=windows&logoColor=white"> <img alt="Jetson" src="https://img.shields.io/badge/Jetson%20Orin-76B900.svg?logo=nvidia&logoColor=white"> <img alt="macOS" src="https://img.shields.io/badge/macOS-000000.svg?logo=apple&logoColor=white"> <img alt="iOS" src="https://img.shields.io/badge/iOS-000000.svg?logo=apple&logoColor=white"> <img alt="Android" src="https://img.shields.io/badge/Android-3DDC84.svg?logo=android&logoColor=white"> 
 
-This project provides a universal inference runtime for [YOLO-Master](https://github.com/Tencent/YOLO-Master) object-detection models, leveraging, [ONNX Runtime](https://onnxruntime.ai/), [NCNN](https://github.com/Tencent/ncnn), [MNN](https://github.com/alibaba/mnn), [TensorRT](https://github.com/nvidia/tensorrt), and [CoreML](https://github.com/apple/coremltools) backends. It runs on almost every platform: Linux, Windows (10/11), Jetson, MacOS, iOS, and **Android (NEW!)**; supports CPU, [CUDA](https://developer.nvidia.com/cuda-toolkit), [MPS](https://developer.apple.com/documentation/metalperformanceshaders), and NPU (on Android and Apple devices). It's capable of auto-detecting the model format, class names, and input size -- designed for real-time, end-to-end edge deployment in some of the most challenging tasks (VisDrone, SKU-110K, AI-TOD-v2, etc.).
+This project provides a universal inference runtime for [YOLO-Master](https://github.com/Tencent/YOLO-Master) object-detection models, leveraging, [ONNX Runtime](https://onnxruntime.ai/), [NCNN](https://github.com/Tencent/ncnn), [MNN](https://github.com/alibaba/mnn), [TensorRT](https://github.com/nvidia/tensorrt), and [CoreML](https://github.com/apple/coremltools) backends. It runs on almost every platform: Linux, Windows (10/11), Jetson, MacOS, **iOS ([Download directly](https://apps.apple.com/app/yolo-master-edge/id6805494583) on App Store)**, and **Android (NEW!)**; supports CPU, [CUDA](https://developer.nvidia.com/cuda-toolkit), [MPS](https://developer.apple.com/documentation/metalperformanceshaders), and NPU (on Android and Apple devices). It's capable of auto-detecting the model format, class names, and input size -- designed for real-time, end-to-end edge deployment in some of the most challenging tasks (VisDrone, SKU-110K, AI-TOD-v2, etc.).
 
 <p align="left">
   <picture>
@@ -10,6 +10,31 @@ This project provides a universal inference runtime for [YOLO-Master](https://gi
     <img src="https://raw.githubusercontent.com/skywalker-lt/yolo-master-edge/main/assets/edge_deployment_architecture_light.png" width="900" alt="Edge Deployment Bundle, Architecture">
   </picture>
 </p>
+
+---
+
+## 📲 Distribution Update (2-12-2026): YOLO-Master Edge iOS v1.2.1 is officially live on the App Store in all countries and regions!
+
+<img height="430" alt="en-1" src="https://github.com/user-attachments/assets/34d42480-a6a7-446c-b403-f6f15cb26ef7" /> <img height="430" alt="en-2" src="https://github.com/user-attachments/assets/628d6f73-960b-439b-9c8f-b7fc775544ae" /> <img height="430" alt="en-4" src="https://github.com/user-attachments/assets/9fc7d296-8cc1-416f-b824-45c847c624af" /> <img height="430" alt="en-8" src="https://github.com/user-attachments/assets/c7aed24b-8480-4d86-acbf-0d7dc92c6b90" />
+
+<a href="https://apps.apple.com/app/yolo-master-edge/id6805494583">
+  <img src="https://developer.apple.com/assets/elements/badges/download-on-the-app-store.svg" height="88" alt="Download on the App Store">
+</a>
+
+
+**After a few months of public TestFlight testing, the native iOS & iPadOS runtime is now generally available on the App Store worldwide!**
+
+Built with SwiftUI upon Core ML backend and the shared `YOLOMasterKit` / C++ core, **YOLO-Master Edge iOS v1.2.1** brings the v1.2.0 unified benchmark schema, expanded model coverage, and whole-body pose estimation to iPhone and iPad. **Fully on-device with no network connections**.
+
+### Features in v1.2.1 (App Store GA)
+
+- **🤸 Whole-Body Pose & 7 Bundled Models:** Alongside real-time object detection and instance segmentation, the iOS app now supports **whole-body pose estimation** (body, hands, and face keypoints) and ships with **7 out-of-the-box Core ML models** (spanning YOLO-Master-v0.1-seg-N, YOLOv11n, YOLOv12n, YOLOv26n, and RTMW-l-384-wholebody), and the custom `.mlpackage` / `.mlmodelc` / `.mlmodel` import from previous builds.
+- **🔥 20-Minute Sustained Thermal Torture Test:** Upgraded **Bench** mode supporting Cold runs across all bundled models and compute units (with pre / inference / decode breakdowns) and up to a **20-minute Sustained loop** with a real-time latency plot, thermal-state timeline, persistent run vault, and R&D-oriented **CSV / `yolomaster-bench/v1` JSON export**.
+- **📹 Live & 📸 Photo Modes:** Real-time camera inference with an async HUD, multi-cam lens switching, and live conf/IoU tuning; plus batch photo library processing (up to 100 imgs) with cached forward passes.
+- **🔒 Strictly Private & Free:** No internet requests and zero telemetry, no ads or subscriptions. All usage data stays on-device.
+
+> **📲 Download:** Search **`YOLO-Master Edge`** on the iOS / iPadOS App Store, or grab it via the [direct App Store link](https://apps.apple.com/app/yolo-master-edge/id6805494583). If you find the app useful for your research or experience, a ⭐️ on this repo and a review on the App Store are greatly appreciated!
+> The first official Android build is expected to release in mid-January. We will keep updating our latest progress.
 
 ---
 
@@ -200,7 +225,7 @@ Drop your Core ML models into directory `ios/Models/`, set your signing team ID 
 
 The app has no internet connection. No data leaves the device, and we don't collect anything. See PRIVACY.md for detailed terms. 
 
-The app is licensed under AGPL-3.0, consistent with YOLO-Master and Ultralytics; coremltools is BSD-3-Clause. It is released for research and personal experience only, and any direct commercial use of this app is prohibited. 
+The source code of the app is licensed under AGPL-3.0, consistent with YOLO-Master and Ultralytics; coremltools is BSD-3-Clause. The models bundled with the App Store build remain under the terms of their own projects; among them is the RTMW whole-body pose model from [MMPose](https://github.com/open-mmlab/mmpose) (Apache-2.0). The app is non-commercial: it is released for research and personal experience only, and any direct commercial use of this app is prohibited. 
 
 ---
 

@@ -83,7 +83,7 @@ final class BenchHistory: ObservableObject {
 /// Thermal-state colour shared by the tach and the history rows.
 func benchUnitIcon(_ c: ComputeChoice) -> String {
     switch c {
-    case .ane: return "bolt.fill"
+    case .auto: return "bolt.fill"
     case .gpu: return "square.stack.3d.up.fill"
     case .cpu: return "cpu"
     }
@@ -100,10 +100,22 @@ func thermalLevelColor(_ level: Int) -> Color {
     switch level { case 0: return .blue; case 1: return .green; case 2: return .orange; default: return .red }
 }
 
+/// What the interface calls a run's mode. The history file stores "Cold run" or "Sustained"
+/// (the raw values of `BenchView.Mode`) whatever language the app was in when the run was
+/// made, and the code compares against those two: they are never translated in place.
+func benchModeLabel(_ stored: String) -> String {
+    switch stored {
+    case "Cold run": return tr("Cold run")
+    case "Sustained": return tr("Sustained")
+    default: return stored
+    }
+}
+
 struct BenchView: View {
     enum Mode: String, CaseIterable, Identifiable {
         case cold = "Cold run", sustained = "Sustained"
         var id: String { rawValue }
+        var label: String { benchModeLabel(rawValue) }   // shown; the raw value is what history stores
     }
     enum Phase: Equatable {
         case idle
@@ -122,12 +134,20 @@ struct BenchView: View {
     @State private var paused = false
     @State private var control = BenchControl()
     @ObservedObject private var history = BenchHistory.shared
+    @ObservedObject private var localizer = Localizer.shared   // the text follows the language
     @State private var showHistory = false
     @State private var runThermalStart = 0
     @State private var runThermalPeak = 0
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.topEdgeGap) private var topGap   // iPhone Duo: keeps the top bar off the screen's edge
     @State private var showSettings = false
     @State private var expandedCards: Set<String> = []
+    // cold run: the models to measure. Kept as the ones the user switched OFF, so every
+    // model is selected by default and one imported later joins the run without a tap.
+    @State private var benchExcluded: Set<String> = []
+    // cold run: the compute units to measure. All three at first, which is what the run
+    // always did; the user can switch units off in `coldConfig` (CPU cells are the slow ones).
+    @State private var benchUnits: Set<ComputeChoice> = Set(ComputeChoice.allCases)
     // sustained target + settings
     @State private var selectedModel: BundledModel?
     @State private var selectedCompute: ComputeChoice = ComputeChoice.deviceDefault
@@ -155,9 +175,9 @@ struct BenchView: View {
         ZStack {
             if results.isEmpty && !running {
                 // vertically centered, matching the Photo tab's "No photos" empty state
-                ContentUnavailableView("No benchmarks yet",
+                ContentUnavailableView(tr("No benchmarks yet"),
                     systemImage: "speedometer",
-                    description: Text("Run a cold pass across every model and compute unit."))
+                    description: Text(tr("Run a cold pass across the selected models and compute units.")))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
@@ -167,7 +187,10 @@ struct BenchView: View {
                         if mode == .cold, let hero = fastest { heroCard(hero) }
                         ForEach(modelsWithResults, id: \.self) { modelCard($0) }
                     }
-                    .padding(.horizontal, 10)
+                    // a wide screen (iPhone Duo, inner display): the cards keep a readable
+                    // width and sit centred; everywhere else this is the 10 pt margin only
+                    .barColumn(sideInset: 10, width: benchMaxWidth)
+                    .frame(maxWidth: .infinity)
                     .padding(.bottom, 24)
                 }
             }
@@ -177,15 +200,20 @@ struct BenchView: View {
                     .onTapGesture { withAnimation(.easeOut(duration: 0.2)) { exportMsg = nil } }
             }
         }
-        .safeAreaInset(edge: .top) { topBar }
+        .safeAreaInset(edge: .top) { topBar.padding(.top, topGap) }   // 0 except on an iPhone Duo
         .onAppear {
             lightHaptic.prepare(); medHaptic.prepare(); notifyHaptic.prepare()
-            guard models.isEmpty else { return }
+            // every time the tab appears (not only the first), so a model imported or
+            // deleted in Settings enters or leaves the list - but never under a run in
+            // progress, which is iterating over the list it started with
+            guard !running else { return }
             Task.detached {
                 let found = BundledModel.discover()
                 await MainActor.run {
-                    models = found
-                    if selectedModel == nil { selectedModel = BundledModel.preferred(in: found) }
+                    guard !running else { return }
+                    if found != models { models = found }
+                    let keep = BundledModel.reselect(selectedModel, in: found)
+                    if keep != selectedModel { selectedModel = keep }
                 }
             }
         }
@@ -216,10 +244,11 @@ struct BenchView: View {
     private var topBar: some View {
         VStack(spacing: 8) {
             HStack {
-                Picker("Mode", selection: $mode) {
-                    ForEach(Mode.allCases) { m in Text(m.rawValue).tag(m) }
+                Picker(tr("Mode"), selection: $mode) {
+                    ForEach(Mode.allCases) { m in Text(m.label).tag(m) }
                 }
                 .pickerStyle(.segmented)
+                .id(localizer.language)   // a picker keeps its options' names: a new one per language (Localization.swift)
                 .disabled(running)
                 Button { withAnimation { showSettings.toggle() } } label: {
                     Image(systemName: "slider.horizontal.3")
@@ -248,43 +277,117 @@ struct BenchView: View {
                         Image(systemName: "play.fill").frame(minWidth: 40)
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(models.isEmpty || (mode == .sustained && selectedModel == nil))
+                    .disabled(models.isEmpty || (mode == .sustained && selectedModel == nil)
+                              || (mode == .cold && (benchModels.isEmpty || benchUnits.isEmpty)))
                 }
             }
             // sustained target + duration are ALWAYS visible in sustained mode
             // (not hidden behind the gear); the gear holds advanced iters/warmup
-            if mode == .sustained { sustainedConfig }
+            if mode == .sustained { sustainedConfig } else { coldConfig }
             if showSettings { advancedSettings }
         }
         .padding(8)
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
-        .padding(.horizontal, 10)
+        .barColumn(sideInset: 10, width: benchMaxWidth)
         .onChange(of: mode) { _, _ in lightHaptic.impactOccurred(); lightHaptic.prepare() }
+    }
+
+    /// The models the cold run measures: all of them unless switched off in `coldConfig`.
+    private var benchModels: [BundledModel] { models.filter { !benchExcluded.contains($0.id) } }
+
+    /// The units the cold run measures, in the order Auto, GPU, CPU: all three unless
+    /// switched off in `coldConfig`.
+    private var benchUnitList: [ComputeChoice] { ComputeChoice.allCases.filter { benchUnits.contains($0) } }
+
+    /// What the unit menu reads: "All 3 units", the chosen units by name ("Auto + GPU"),
+    /// or "No units" (the play button is disabled then).
+    private var benchUnitsLabel: String {
+        let chosen = benchUnitList
+        if chosen.count == ComputeChoice.allCases.count { return tr("All {0} units", chosen.count) }
+        return chosen.isEmpty ? tr("No units") : chosen.map(\.label).joined(separator: " + ")
+    }
+
+    /// Cold run: which models to measure and on which compute units. Two menus of switches
+    /// that stay open while items are ticked: one per model with its type icon, all on by
+    /// default, and one per unit, all on by default. Every selected model is measured on
+    /// every selected unit. (Up to 1.1.0 build 2 the units could not be chosen: the run was
+    /// always models x all three, and a line of text said so.) CPU is offered here whatever
+    /// "Allow CPU inference" says, as it always was measured.
+    private var coldConfig: some View {
+        let chosen = benchModels.count
+        return HStack {
+            Menu {
+                Button(chosen == models.count ? tr("Deselect all") : tr("Select all")) {
+                    benchExcluded = chosen == models.count ? Set(models.map(\.id)) : []
+                }
+                .menuActionDismissBehavior(.disabled)
+                Divider()
+                ForEach(models) { m in
+                    Toggle(isOn: Binding(
+                        get: { !benchExcluded.contains(m.id) },
+                        set: { on in
+                            if on { benchExcluded.remove(m.id) } else { benchExcluded.insert(m.id) }
+                        })) {
+                        Label { Text(m.fullName) } icon: { ModelIcon.image(m.kind) }
+                    }
+                    .menuActionDismissBehavior(.disabled)
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Text(chosen == models.count ? tr("All {0} models", models.count)
+                         : tr("{0} of {1} models", chosen, models.count)).lineLimit(1)
+                    Image(systemName: "chevron.up.chevron.down").font(.caption2)
+                }
+            }
+            .fixedSize()
+            Spacer(minLength: 0)
+            Text(tr("on")).font(.caption).foregroundStyle(.secondary)
+            Menu {
+                ForEach(ComputeChoice.allCases) { c in
+                    Toggle(c.label, isOn: Binding(
+                        get: { benchUnits.contains(c) },
+                        set: { on in
+                            if on { benchUnits.insert(c) } else { benchUnits.remove(c) }
+                        }))
+                    .menuActionDismissBehavior(.disabled)
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Text(benchUnitsLabel).lineLimit(1)
+                    Image(systemName: "chevron.up.chevron.down").font(.caption2)
+                }
+            }
+            .fixedSize()
+        }
+        .padding(10)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
+        .disabled(running || models.isEmpty)
     }
 
     private var sustainedConfig: some View {
         VStack(spacing: 8) {
             HStack {
                 Menu {
-                    Picker("Model", selection: $selectedModel) {
-                        ForEach(models) { m in Text(m.fullName).tag(Optional(m)) }
+                    Picker(tr("Model"), selection: $selectedModel) {
+                        ForEach(models) { m in
+                            Label { Text(m.fullName) } icon: { ModelIcon.image(m.kind) }
+                                .tag(Optional(m))
+                        }
                     }
                 } label: {
-                    HStack(spacing: 3) {
-                        Text(selectedModel?.shortID ?? "Model").lineLimit(1)
-                        Image(systemName: "chevron.up.chevron.down").font(.caption2)
-                    }
+                    ModelChip(model: selectedModel)
                 }
                 .fixedSize()
-                Picker("Unit", selection: $selectedCompute) {
-                    ForEach(ComputeChoice.allCases) { c in Text(c.rawValue).tag(c) }
+                Picker(tr("Unit"), selection: $selectedCompute) {
+                    ForEach(ComputeChoice.allCases) { c in Text(c.label).tag(c) }
                 }
                 .pickerStyle(.segmented)
+                .id(localizer.language)   // a picker keeps its options' names: a new one per language (Localization.swift)
             }
             // manual duration selection: a fine stepper plus quick presets
             HStack(spacing: 8) {
                 Stepper(value: $sustainedMinutes, in: 1...Double(maxSustained), step: 1) {
-                    Text("Duration: \(Int(sustainedMinutes)) min")
+                    Text(tr("Duration: {0} min", Int(sustainedMinutes)))
                         .font(.caption.monospacedDigit())
                 }
                 ForEach([3, 5, 10, 20].filter { $0 < maxSustained }, id: \.self) { p in
@@ -311,14 +414,14 @@ struct BenchView: View {
     private var advancedSettings: some View {
         VStack(spacing: 6) {
             Stepper(value: $iters, in: 20...200, step: 10) {
-                Text("Timed iters: \(iters)").font(.caption)
+                Text(tr("Timed iters: {0}", iters)).font(.caption)
             }
             Stepper(value: $warmup, in: 0...50, step: 5) {
-                Text("Warmup: \(warmup)").font(.caption)
+                Text(tr("Warmup: {0}", warmup)).font(.caption)
             }
             Text(mode == .sustained
-                 ? "In Sustained mode these set the cold baseline the throttle is measured against."
-                 : "Per model x unit cell in the cold run.")
+                 ? tr("In Sustained mode these set the cold baseline the throttle is measured against.")
+                 : tr("Per model × unit cell in the cold run."))
                 .font(.caption2).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -335,7 +438,7 @@ struct BenchView: View {
             if paused {
                 HStack(spacing: 4) {
                     Image(systemName: "pause.circle.fill")
-                    Text("Paused").font(.caption.bold())
+                    Text(tr("Paused")).font(.caption.bold())
                 }
                 .foregroundStyle(.orange)
                 .frame(maxWidth: .infinity)
@@ -364,9 +467,9 @@ struct BenchView: View {
             }
             HStack(spacing: 6) {
                 if let b = sparkBaseline {
-                    Text("cold \(fmt(b))").font(.caption2).foregroundStyle(.secondary)
+                    Text(tr("cold {0}", fmt(b))).font(.caption2).foregroundStyle(.secondary)
                 }
-                Text("→ \(running ? "live" : "final") \(fmt(liveMs)) ms")
+                Text(running ? tr("→ live {0} ms", fmt(liveMs)) : tr("→ final {0} ms", fmt(liveMs)))
                     .font(.caption2.monospacedDigit())
                 Spacer()
                 if runDuration > 0 {
@@ -384,17 +487,17 @@ struct BenchView: View {
         case .loadingModel(let m, let u):
             HStack(spacing: 8) {
                 ProgressView()
-                Text("Loading \(m) to \(u)").font(.caption)
+                Text(tr("Loading {0} @ {1}", m, u)).font(.caption)
             }
         case .benchmarking(let m, let u, let d, let t):
             VStack(alignment: .leading, spacing: 4) {
-                Text("Benchmarking \(m) @ \(u)").font(.caption)
+                Text(tr("Benchmarking {0} @ {1}", m, u)).font(.caption)
                 ProgressView(value: Double(d), total: Double(max(t, 1)))
                 Text("\(d)/\(t)").font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
             }
         case .sustained(let m, let u, let e, let tot):
             VStack(alignment: .leading, spacing: 4) {
-                Text("Sustained \(m) @ \(u)").font(.caption)
+                Text(tr("Sustained {0} @ {1}", m, u)).font(.caption)
                 ProgressView(value: Double(e), total: Double(max(tot, 1)))
                 Text("\(e / 60)m \(e % 60)s / \(tot / 60)m")
                     .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
@@ -416,9 +519,9 @@ struct BenchView: View {
             .tint(msColor(r.coldMedian))
             .frame(width: 60, height: 60)
             VStack(alignment: .leading, spacing: 2) {
-                Text("FASTEST").font(.caption2).foregroundStyle(.secondary)
+                Text(tr("FASTEST")).font(.caption2).foregroundStyle(.secondary)
                 Text(r.fullName).font(.headline).lineLimit(1).minimumScaleFactor(0.6)
-                Text("\(r.compute.rawValue)  ·  \(fmt(r.coldMedian)) ms  ·  \(Int(r.fpsEquiv)) FPS")
+                Text("\(r.compute.label)  ·  \(fmt(r.coldMedian)) ms  ·  \(Int(r.fpsEquiv)) FPS")
                     .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
             }
             Spacer(minLength: 0)
@@ -430,14 +533,16 @@ struct BenchView: View {
     private func modelCard(_ mid: String) -> some View {
         let rows = results.filter { $0.modelId == mid }.sorted { $0.coldMedian < $1.coldMedian }
         let title = rows.first?.fullName ?? mid
-        let fastestUnit = rows.first?.compute
+        // "fastest <unit>" compares units, so it needs two rows: with one unit selected (or
+        // only one measured so far) the tag named the only unit there was
+        let fastestUnit = rows.count > 1 ? rows.first?.compute : nil
         let expanded = expandedCards.contains(mid)
         return VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text(title).font(.subheadline.bold()).lineLimit(1).minimumScaleFactor(0.6)
                 Spacer()
                 if let f = fastestUnit {
-                    Text("fastest \(f.rawValue)").font(.caption2)
+                    Text(tr("fastest {0}", f.label)).font(.caption2)
                         .padding(.horizontal, 6).padding(.vertical, 2)
                         .background(.green.opacity(0.2), in: Capsule())
                 }
@@ -445,23 +550,23 @@ struct BenchView: View {
                     .font(.caption2).foregroundStyle(.tertiary)
             }
             ForEach(rows) { r in
-                DetailBar(icon: unitIcon(r.compute), name: r.compute.rawValue,
+                DetailBar(icon: unitIcon(r.compute), name: r.compute.label,
                           ms: r.coldMedian, fullScale: 50,
                           color: msColor(r.coldMedian), value: "\(fmt(r.coldMedian))")
                 if let s = r.sustainedMedian, let tp = r.throttlePct {
-                    DetailBar(icon: "flame", name: "sustained", ms: s, fullScale: 50,
+                    DetailBar(icon: "flame", name: tr("sustained"), ms: s, fullScale: 50,
                               color: msColor(s), value: "+\(Int(tp))%")
                 }
             }
             if expanded {
                 Divider()
                 ForEach(rows) { r in
-                    Text("\(r.compute.rawValue) · \(Int(r.fpsEquiv)) FPS · p90 \(fmt(r.coldP90))")
+                    Text("\(r.compute.label) · \(Int(r.fpsEquiv)) FPS · p90 \(fmt(r.coldP90))")
                         .font(.caption2).foregroundStyle(.secondary)
-                    DetailBar(icon: "aspectratio", name: "preprocess", ms: r.pre)
-                    DetailBar(icon: "cpu", name: "inference", ms: r.inf)
-                    DetailBar(icon: "rectangle.dashed", name: "decode", ms: r.dec)
-                    DetailBar(icon: "timer", name: "end to end", ms: r.pre + r.inf + r.dec,
+                    DetailBar(icon: "aspectratio", name: tr("preprocess"), ms: r.pre)
+                    DetailBar(icon: "cpu", name: tr("inference"), ms: r.inf)
+                    DetailBar(icon: "rectangle.dashed", name: tr("decode"), ms: r.dec)
+                    DetailBar(icon: "timer", name: tr("end to end"), ms: r.pre + r.inf + r.dec,
                               fullScale: 100, greenUntil: 50)
                 }
             }
@@ -502,7 +607,7 @@ struct BenchView: View {
     }
     private func unitIcon(_ c: ComputeChoice) -> String {
         switch c {
-        case .ane: return "bolt.fill"
+        case .auto: return "bolt.fill"
         case .gpu: return "square.stack.3d.up.fill"
         case .cpu: return "cpu"
         }
@@ -567,9 +672,11 @@ struct BenchView: View {
     /// Called on SUCCESSFUL completion (not on cancel): saves the run to history.
     private func finishRun(sustained: Bool, thermalTimeline: [Int]? = nil, durationSec: Int? = nil) {
         if !results.isEmpty {
+            // made once and stored: a run keeps the name it got in the language of that day
+            // (the user can rename it in History)
             let name = sustained
-                ? "\(results.first?.shortID ?? "run") · \(selectedCompute.rawValue) · \(Int(sustainedMinutes))min"
-                : "Cold run · \(modelsWithResults.count) models"
+                ? "\(results.first?.shortID ?? "run") · \(selectedCompute.label) · \(Int(sustainedMinutes))min"
+                : tr("Cold run · {0} models", modelsWithResults.count)
             history.add(BenchRun(
                 name: name, date: Date(),
                 mode: sustained ? "Sustained" : "Cold run",
@@ -613,21 +720,21 @@ struct BenchView: View {
 
     private func runCold() {
         let warmN = warmup, iterN = iters
+        let chosen = benchModels          // the selection as it stands when the run starts
+        let units = benchUnitList         // ditto for the units, in the order Auto, GPU, CPU
         loopTask = Task.detached(priority: .userInitiated) {
             let img = testImage()
-            let units = ComputeChoice.allCases
-            let total = models.count * units.count
+            let total = chosen.count * units.count
             var done = 0
-            for m in models {
+            for m in chosen {
                 for c in units {
                     if control.cancelled { return }
                     if !(await pauseGate()) { return }
-                    await MainActor.run { phase = .loadingModel(m.fullName, c.rawValue) }
-                    guard let url = try? m.compiledURL(),
-                          let det = try? Detector(modelURL: url, compute: c.mode) else {
+                    await MainActor.run { phase = .loadingModel(m.fullName, c.label) }
+                    guard let det = try? m.makeDetector(compute: c.mode) else {
                         done += 1; continue
                     }
-                    await MainActor.run { phase = .benchmarking(m.fullName, c.rawValue, done, total) }
+                    await MainActor.run { phase = .benchmarking(m.fullName, c.label, done, total) }
                     for _ in 0..<warmN { autoreleasepool { _ = try? det.inferOnly(img) } }
                     var ms: [Double] = []
                     for _ in 0..<iterN {
@@ -645,7 +752,7 @@ struct BenchView: View {
                     let d = done
                     await MainActor.run {
                         withAnimation(.spring(duration: 0.3)) { results.append(r) }
-                        phase = .benchmarking(m.fullName, c.rawValue, d, total)
+                        phase = .benchmarking(m.fullName, c.label, d, total)
                         lightHaptic.impactOccurred(); lightHaptic.prepare()
                     }
                 }
@@ -660,9 +767,8 @@ struct BenchView: View {
         let totalS = Int(sustainedMinutes * 60)
         loopTask = Task.detached(priority: .userInitiated) {
             let img = testImage()
-            await MainActor.run { phase = .loadingModel(m.fullName, c.rawValue) }
-            guard let url = try? m.compiledURL(),
-                          let det = try? Detector(modelURL: url, compute: c.mode) else {
+            await MainActor.run { phase = .loadingModel(m.fullName, c.label) }
+            guard let det = try? m.makeDetector(compute: c.mode) else {
                 await MainActor.run { running = false; phase = .idle }; return
             }
             // cold baseline
@@ -704,7 +810,7 @@ struct BenchView: View {
                     await MainActor.run {
                         sparkSamples = pts; sparkThermal = winTherm; liveMs = liveMed
                         runDuration = Int(elapsed)
-                        phase = .sustained(m.fullName, c.rawValue, Int(elapsed), totalS)
+                        phase = .sustained(m.fullName, c.label, Int(elapsed), totalS)
                     }
                 }
             }
@@ -756,7 +862,7 @@ struct BenchView: View {
         let gen = exportGen
         withAnimation(.spring(duration: 0.3)) {
             exportOK = ok
-            exportMsg = ok ? "benchmark.csv ready" : "Export failed"
+            exportMsg = ok ? tr("benchmark.csv ready") : tr("Export failed")
         }
         if ok { share(url) }
         Task {
@@ -813,6 +919,7 @@ struct ThermalBar: View {
 /// throttle sparkline + thermal-timeline bar.
 struct HistoryView: View {
     @ObservedObject var history: BenchHistory
+    @ObservedObject private var localizer = Localizer.shared   // the text follows the language
     @Environment(\.dismiss) private var dismiss
     @State private var query = ""
     @State private var sort: SortKey = .time
@@ -826,7 +933,16 @@ struct HistoryView: View {
     @State private var exportOK = false
     @State private var exportGen = 0
 
-    enum SortKey: String, CaseIterable, Identifiable { case time = "Time", name = "Name"; var id: String { rawValue } }
+    enum SortKey: String, CaseIterable, Identifiable {
+        case time = "Time", name = "Name"
+        var id: String { rawValue }
+        var label: String {
+            switch self {
+            case .time: return tr("Time")
+            case .name: return tr("Name")
+            }
+        }
+    }
 
     private var shown: [BenchRun] {
         var r = history.runs
@@ -835,6 +951,7 @@ struct HistoryView: View {
             r = r.filter { run in
                 run.name.localizedCaseInsensitiveContains(q)
                 || run.mode.localizedCaseInsensitiveContains(q)
+                || benchModeLabel(run.mode).localizedCaseInsensitiveContains(q)   // the mode as the card shows it
                 || run.results.contains { $0.fullName.localizedCaseInsensitiveContains(q) }
             }
         }
@@ -850,8 +967,8 @@ struct HistoryView: View {
         NavigationStack {
             ZStack {
                 if history.runs.isEmpty {
-                    ContentUnavailableView("No saved runs", systemImage: "clock.arrow.circlepath",
-                        description: Text("Completed cold and sustained runs are saved here."))
+                    ContentUnavailableView(tr("No saved runs"), systemImage: "clock.arrow.circlepath",
+                        description: Text(tr("Completed cold and sustained runs are saved here.")))
                 } else {
                     ScrollView {
                         LazyVStack(spacing: 8) {
@@ -860,7 +977,7 @@ struct HistoryView: View {
                         .padding(.horizontal)
                         .padding(.vertical, 8)
                     }
-                    .searchable(text: $query, prompt: "Search runs or models")
+                    .searchable(text: $query, prompt: tr("Search runs or models"))
                 }
                 if let msg = exportMsg {
                     ExportToast(success: exportOK, message: msg)
@@ -868,14 +985,15 @@ struct HistoryView: View {
                         .onTapGesture { withAnimation(.easeOut(duration: 0.2)) { exportMsg = nil } }
                 }
             }
-            .navigationTitle("History")
+            .navigationTitle(tr("History"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Menu {
-                        Picker("Sort", selection: $sort) {
-                            ForEach(SortKey.allCases) { Text($0.rawValue).tag($0) }
+                        Picker(tr("Sort"), selection: $sort) {
+                            ForEach(SortKey.allCases) { Text($0.label).tag($0) }
                         }
+                        .id(localizer.language)   // a picker keeps its options' names: a new one per language (Localization.swift)
                     } label: {
                         Image(systemName: "arrow.up.arrow.down")
                     }
@@ -885,14 +1003,14 @@ struct HistoryView: View {
                         Button { exportRuns() } label: { Image(systemName: "square.and.arrow.up") }
                         EditButton()
                     }
-                    Button("Done") { dismiss() }
+                    Button(tr("Done")) { dismiss() }
                 }
             }
-            .alert("Rename run", isPresented: Binding(
+            .alert(tr("Rename run"), isPresented: Binding(
                 get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
-                TextField("Name", text: $newName)
-                Button("Cancel", role: .cancel) { renaming = nil }
-                Button("Save") {
+                TextField(tr("Name"), text: $newName)
+                Button(tr("Cancel"), role: .cancel) { renaming = nil }
+                Button(tr("Save")) {
                     if let r = renaming, !newName.isEmpty { history.rename(r.id, newName) }
                     renaming = nil
                 }
@@ -914,7 +1032,7 @@ struct HistoryView: View {
                 }
                 Text(run.name).font(.subheadline.bold()).lineLimit(1)
                 Spacer()
-                Text(run.mode).font(.caption2)
+                Text(benchModeLabel(run.mode)).font(.caption2)
                     .padding(.horizontal, 6).padding(.vertical, 2)
                     .background((run.mode == "Sustained" ? Color.orange : Color.blue).opacity(0.2),
                                 in: Capsule())
@@ -932,7 +1050,7 @@ struct HistoryView: View {
             }
             .font(.caption2).foregroundStyle(.secondary)
             if let f = run.fastest {
-                Text("fastest \(f.shortID) @ \(f.compute.rawValue) · \(fmt(f.coldMedian)) ms · \(Int(f.fpsEquiv)) FPS")
+                Text(tr("fastest {0} @ {1} · {2} ms · {3} FPS", f.shortID, f.compute.label, fmt(f.coldMedian), Int(f.fpsEquiv)))
                     .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
             }
             if isOpen {
@@ -943,7 +1061,7 @@ struct HistoryView: View {
                     if run.mode == "Sustained", let tl = run.thermalTimeline, !tl.isEmpty {
                         ThermalBar(levels: tl).frame(height: 8).padding(.top, 8)
                         if let tp = run.fastest?.throttlePct {
-                            Text("throttle +\(Int(tp))%").font(.caption2.monospacedDigit())
+                            Text(tr("throttle +{0}%", Int(tp))).font(.caption2.monospacedDigit())
                                 .foregroundStyle(.orange)
                         }
                     }
@@ -955,7 +1073,7 @@ struct HistoryView: View {
                             : $0.modelId < $1.modelId          // group by model, not by global rank
                     }) { r in
                         DetailBar(icon: benchUnitIcon(r.compute),
-                                  name: "\(r.shortID) \(r.compute.rawValue)",
+                                  name: "\(r.shortID) \(r.compute.label)",
                                   ms: r.coldMedian, fullScale: scale,
                                   color: msColor(r.coldMedian),
                                   value: asFPS ? "\(Int(r.fpsEquiv)) fps" : "\(fmt(r.coldMedian)) ms",
@@ -989,9 +1107,9 @@ struct HistoryView: View {
             }
         }
         .contextMenu {
-            Button { renaming = run; newName = run.name } label: { Label("Rename", systemImage: "pencil") }
-            Button { exportRuns([run]) } label: { Label("Export", systemImage: "square.and.arrow.up") }
-            Button(role: .destructive) { history.delete([run.id]) } label: { Label("Delete", systemImage: "trash") }
+            Button { renaming = run; newName = run.name } label: { Label(tr("Rename"), systemImage: "pencil") }
+            Button { exportRuns([run]) } label: { Label(tr("Export"), systemImage: "square.and.arrow.up") }
+            Button(role: .destructive) { history.delete([run.id]) } label: { Label(tr("Delete"), systemImage: "trash") }
         }
     }
 
@@ -1006,7 +1124,8 @@ struct HistoryView: View {
         UINotificationFeedbackGenerator().notificationOccurred(ok ? .success : .error)
         withAnimation(.spring(duration: 0.3)) {
             exportOK = ok
-            exportMsg = ok ? "\(runs.count) run\(runs.count == 1 ? "" : "s") exported" : "Export failed"
+            exportMsg = !ok ? tr("Export failed")
+                : (runs.count == 1 ? tr("{0} run exported", runs.count) : tr("{0} runs exported", runs.count))
         }
         if ok { share(url) }
         Task {

@@ -1,9 +1,7 @@
 # Privacy Policy
 
-Effective date: 2026-08-26
-
-YOLO-Master for iOS ("the app") is an on-device object detection app. This
-policy explains what the app accesses and what happens to that information.
+YOLO-Master Edge ("the app") is an on-device object detection app. This policy
+explains what the app accesses and what happens to that information.
 
 ## Summary
 
@@ -44,4 +42,3 @@ We may update this policy. Any changes will be posted at this URL.
 
 - Project repository: https://github.com/skywalker-lt/yolo-master-edge
 - Report an issue: https://github.com/skywalker-lt/yolo-master-edge/issues
-- Contact email: <add your preferred contact email here>
