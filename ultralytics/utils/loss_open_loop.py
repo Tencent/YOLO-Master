@@ -1,0 +1,550 @@
+"""Multi-objective open-set recurrent training loss for YOLO-Master-Loop.
+
+Implements ``OpenLoopLoss``:
+1. Increasing-weight Deep Supervision (``L_det^(t)``): CIoU+DFL box loss, known-class
+   cosine-logit BCE/VFL, and decoupled Agnostic Objectness loss with IoU-guided soft
+   positive targets and configurable unknown-safe negative weighting:
+   - ``"loop_geo"`` (default): DFL edge sharpness + cross-step box IoU consistency
+     continuous soft negative weighting (zero VOC-20 semantic bias, zero fixed Top-M).
+   - ``"ema_soft"``: PROB-style online EMA diagonal Gaussian foreground likelihood
+     continuous soft negative weighting.
+   - ``"bce"``: standard hard-negative BCE baseline for ablation.
+2. Anti-collapse Monotonic Refinement Loss (``L_mono``, ``t >= 2``) using stop-gradient
+   and a unified final-step positive anchor mask to avoid cross-step TAL misalignment.
+3. Open-Set Anti-Collapse & Step-Wise Anti-Assimilation Loss (``L_open``) with 20%
+   epoch warmup gating.
+4. Prototype Hypersphere Uniformity Loss (``L_proto``, Mode A visual prototypes only).
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Any
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from ultralytics.nn.modules.head_open import compute_free_energy
+from ultralytics.utils.loss import BboxLoss
+from ultralytics.utils.metrics import bbox_iou
+from ultralytics.utils.ops import xywh2xyxy
+from ultralytics.utils.tal import TaskAlignedAssigner, dist2bbox, make_anchors
+
+
+class OpenLoopLoss(nn.Module):
+    """Joint multi-objective training criterion for YOLO-Master-Loop.
+
+    Args:
+        model (nn.Module): De-paralleled ``LoopDetectionModel`` instance.
+        obj_neg_mode (str): Unknown-safe negative supervision mode for Agnostic Obj:
+            ``"loop_geo"`` (default), ``"ema_soft"``, or ``"bce"``.
+        lambda_mono (float): Weight for monotonic refinement loss ``L_mono``.
+        lambda_open (float): Weight for open-set anti-collapse / anti-assimilation ``L_open``.
+        lambda_proto (float): Weight for prototype hypersphere uniformity ``L_proto``.
+        warmup_ratio (float): Fraction of total epochs before enabling ``L_open`` (default 0.20).
+        theta_obj (float): Objectness threshold for pseudo-unknown mining (default 0.60).
+        m_in (float): Known-class upper free-energy margin.
+        m_out (float): Pseudo-unknown lower free-energy margin.
+        eta (float): Step-wise anti-assimilation penalty weight on ``max(0, E^(1) - E^(K))``.
+        m_proto (float): Cosine margin for prototype hypersphere uniformity.
+        delta_cls (float): Margin for monotonic classification loss improvement.
+        delta_box (float): Margin for monotonic box loss improvement.
+        neg_gamma (float): Focusing exponent for continuous soft negative weight ``(1 - c)^gamma``.
+        alpha_bg (float): Scaling factor for background objectness loss.
+        dfl_bg_reg (float): Tiny uniform-entropy regularizer on confident background DFL logits
+            in ``"loop_geo"`` mode to prevent spurious early background DFL spikes.
+        tal_topk (int): Top-k candidates for ``TaskAlignedAssigner``.
+    """
+
+    def __init__(
+        self,
+        model: nn.Module,
+        obj_neg_mode: str = "loop_geo",
+        lambda_mono: float = 1.0,
+        lambda_open: float = 0.6,
+        lambda_proto: float = 0.1,
+        warmup_ratio: float = 0.20,
+        theta_obj: float = 0.65,
+        m_in: float = -0.75,
+        m_out: float = -0.40,
+        eta: float = 3.0,
+        eta_contract: float = 0.3,
+        delta_e_contract: float = 0.05,
+        m_proto: float = 0.1,
+        delta_cls: float = 0.01,
+        delta_box: float = 0.01,
+        neg_gamma: float = 2.0,
+        alpha_bg: float = 2.0,
+        dfl_bg_reg: float = 0.01,
+        max_pseudo_unk_per_img: int = 10,
+        tal_topk: int = 10,
+    ) -> None:
+        """Initialize OpenLoopLoss with model strides, assigner, and open-set hyperparameters."""
+        super().__init__()
+        if obj_neg_mode not in {"loop_geo", "ema_soft", "bce"}:
+            raise ValueError(f"obj_neg_mode must be 'loop_geo', 'ema_soft', or 'bce', got {obj_neg_mode!r}")
+
+        device = next(model.parameters()).device
+        m = model.model[-1]  # OpenCodaHead
+        h = getattr(model, "args", None)
+
+        self.device = device
+        self.hyp = h
+        self.stride = m.stride
+        self.nc = m.nc
+        self.reg_max = m.reg_max
+        self.use_dfl = m.reg_max > 1
+        self.bce = nn.BCEWithLogitsLoss(reduction="none")
+
+        self.obj_neg_mode = obj_neg_mode
+        self.lambda_mono = float(lambda_mono)
+        self.lambda_open = float(lambda_open)
+        self.lambda_proto = float(lambda_proto)
+        self.warmup_ratio = float(warmup_ratio)
+        self.theta_obj = float(theta_obj)
+        self.m_in = float(m_in)
+        self.m_out = float(m_out)
+        self.eta = float(eta)
+        self.eta_contract = float(eta_contract)
+        self.delta_e_contract = float(delta_e_contract)
+        self.m_proto = float(m_proto)
+        self.delta_cls = float(delta_cls)
+        self.delta_box = float(delta_box)
+        self.neg_gamma = float(neg_gamma)
+        self.alpha_bg = float(alpha_bg)
+        self.dfl_bg_reg = float(dfl_bg_reg)
+        self.max_pseudo_unk_per_img = int(max_pseudo_unk_per_img)
+
+        self.epoch_progress: float = 0.0  # Updated by trainer callback via set_epoch_progress
+        self.ema_momentum: float = 0.99
+        self.register_buffer("ema_mu", torch.empty(0, device=device))
+        self.register_buffer("ema_var", torch.empty(0, device=device))
+        self.ema_initialized: bool = False
+
+        self.assigner = TaskAlignedAssigner(
+            topk=tal_topk,
+            num_classes=self.nc,
+            alpha=0.5,
+            beta=6.0,
+            stride=self.stride.tolist(),
+        )
+        self.bbox_loss = BboxLoss(m.reg_max).to(device)
+        self.proj = torch.arange(m.reg_max, dtype=torch.float32, device=device)
+        self.last_diagnostics: dict[str, float] = {}
+
+    def set_epoch_progress(self, epoch: int, epochs: int) -> None:
+        """Update normalized training progress ``epoch / max(epochs, 1)`` for warmup gating."""
+        self.epoch_progress = float(epoch) / float(max(int(epochs), 1))
+
+    def _preprocess_targets(self, targets: torch.Tensor, batch_size: int, scale_tensor: torch.Tensor) -> torch.Tensor:
+        """Convert flat target tensor ``[M, 6]`` to padded ``[B, max_gt, 5]`` in xyxy pixel coords."""
+        nl, ne = targets.shape
+        if nl == 0:
+            return torch.zeros(batch_size, 0, ne - 1, device=self.device)
+        batch_idx = targets[:, 0].long()
+        _, counts = batch_idx.unique(return_counts=True)
+        out = torch.zeros(batch_size, int(counts.max().item()), ne - 1, device=self.device)
+        offsets = torch.zeros(batch_size + 1, dtype=torch.long, device=self.device)
+        offsets.scatter_add_(0, batch_idx + 1, torch.ones_like(batch_idx))
+        offsets = offsets.cumsum(0)
+        within_idx = torch.arange(nl, device=self.device) - offsets[batch_idx]
+        out[batch_idx, within_idx] = targets[:, 1:]
+        out[..., 1:5] = xywh2xyxy(out[..., 1:5].mul_(scale_tensor))
+        return out
+
+    def _decode_boxes(self, anchor_points: torch.Tensor, pred_dist: torch.Tensor) -> torch.Tensor:
+        """Decode ``[B, N, 4*reg_max]`` DFL logits into ``[B, N, 4]`` xyxy boxes in grid units."""
+        if self.use_dfl:
+            b, a, c = pred_dist.shape
+            pred_dist = (
+                pred_dist.view(b, a, 4, c // 4)
+                .softmax(3)
+                .matmul(self.proj.to(device=pred_dist.device, dtype=pred_dist.dtype))
+            )
+        return dist2bbox(pred_dist, anchor_points, xywh=False)
+
+    def _compute_max_gt_iou(
+        self,
+        pred_bboxes_px: torch.Tensor,
+        gt_bboxes: torch.Tensor,
+        mask_gt: torch.Tensor,
+    ) -> torch.Tensor:
+        """Compute maximum IoU between each predicted box ``[B, N, 4]`` and all valid GT boxes."""
+        bs, n_anc, _ = pred_bboxes_px.shape
+        if gt_bboxes.shape[1] == 0:
+            return torch.zeros(bs, n_anc, device=pred_bboxes_px.device, dtype=torch.float32)
+
+        # Pairwise IoU [B, N, M] computed cleanly in FP32 without grad.
+        p = pred_bboxes_px.detach().float().unsqueeze(2)  # [B, N, 1, 4]
+        g = gt_bboxes.detach().float().unsqueeze(1)  # [B, 1, M, 4]
+        inter_x1 = torch.maximum(p[..., 0], g[..., 0])
+        inter_y1 = torch.maximum(p[..., 1], g[..., 1])
+        inter_x2 = torch.minimum(p[..., 2], g[..., 2])
+        inter_y2 = torch.minimum(p[..., 3], g[..., 3])
+        inter = (inter_x2 - inter_x1).clamp_min(0.0) * (inter_y2 - inter_y1).clamp_min(0.0)
+        area_p = (p[..., 2] - p[..., 0]).clamp_min(0.0) * (p[..., 3] - p[..., 1]).clamp_min(0.0)
+        area_g = (g[..., 2] - g[..., 0]).clamp_min(0.0) * (g[..., 3] - g[..., 1]).clamp_min(0.0)
+        union = (area_p + area_g - inter).clamp_min(1e-7)
+        iou = (inter / union) * mask_gt.squeeze(-1).unsqueeze(1).float()
+        return iou.max(dim=-1).values  # [B, N]
+
+    def _compute_dfl_edge_sharpness(self, pred_dist: torch.Tensor) -> torch.Tensor:
+        """Compute class-agnostic DFL boundary sharpness ``c_edge in [0, 1]`` from ``[B, N, 4*R]``."""
+        if not self.use_dfl:
+            return torch.zeros(pred_dist.shape[:2], device=pred_dist.device, dtype=torch.float32)
+        b, n, _ = pred_dist.shape
+        probs = F.softmax(pred_dist.detach().float().view(b, n, 4, self.reg_max), dim=-1)
+        ent = -(probs * torch.log(probs.clamp_min(1e-7))).sum(dim=-1)  # [B, N, 4]
+        norm_ent = ent.mean(dim=-1) / math.log(self.reg_max)
+        return (1.0 - norm_ent).clamp(0.0, 1.0)
+
+    @torch.no_grad()
+    def _update_and_score_ema(self, geo_feat: torch.Tensor, fg_mask: torch.Tensor) -> torch.Tensor:
+        """Update online diagonal Gaussian ``(mu_fg, var_fg)`` and return likelihood ``s_fg in [0, 1]``."""
+        feat_f = geo_feat.detach().float()
+        c_dim = feat_f.shape[-1]
+        if fg_mask.any():
+            pos_feat = feat_f[fg_mask]  # [N_pos, C]
+            batch_mu = pos_feat.mean(dim=0)
+            batch_var = pos_feat.var(dim=0, unbiased=False).clamp_min(1e-4)
+            if not self.ema_initialized or self.ema_mu.numel() != c_dim:
+                self.ema_mu = batch_mu.clone()
+                self.ema_var = batch_var.clone()
+                self.ema_initialized = True
+            else:
+                m = self.ema_momentum
+                self.ema_mu.mul_(m).add_(batch_mu, alpha=1.0 - m)
+                self.ema_var.mul_(m).add_(batch_var, alpha=1.0 - m)
+
+        if not self.ema_initialized or self.ema_mu.numel() != c_dim:
+            return torch.zeros(feat_f.shape[:2], device=feat_f.device, dtype=torch.float32)
+
+        diff_sq = (feat_f - self.ema_mu.view(1, 1, c_dim)).pow(2)
+        mahal = (diff_sq / (self.ema_var.view(1, 1, c_dim) + 1e-4)).mean(dim=-1)
+        return torch.exp(-0.5 * mahal).clamp(0.0, 1.0)
+
+    def _compute_agnostic_obj_loss(
+        self,
+        obj_logits: torch.Tensor,
+        obj_probs: torch.Tensor,
+        pred_dist: torch.Tensor,
+        pred_bboxes_px: torch.Tensor,
+        pred_bboxes_first_px: torch.Tensor,
+        target_bboxes_px: torch.Tensor,
+        fg_mask: torch.Tensor,
+        max_gt_iou: torch.Tensor,
+        geo_feat: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Compute decoupled Agnostic Objectness loss with configurable unknown-safe negatives.
+
+        Returns:
+            (tuple): ``(loss_obj, geo_prior_score, dfl_bg_reg_loss)``.
+        """
+        num_pos = max(float(fg_mask.sum().item()), 1.0)
+
+        # 1. Positive anchors: IoU-guided soft target q_i = sg(IoU(pred_box, assigned_gt))
+        if fg_mask.any():
+            pos_iou = (
+                bbox_iou(pred_bboxes_px[fg_mask].detach().float(), target_bboxes_px[fg_mask].detach().float(), xywh=False)
+                .squeeze(-1)
+                .clamp(0.0, 1.0)
+            )
+            loss_pos = self.bce(obj_logits[fg_mask].float(), pos_iou).sum() / num_pos
+        else:
+            loss_pos = obj_logits.sum() * 0.0
+
+        # 2. Negative anchors: unknown-safe continuous soft weighting
+        far_bg_mask = (~fg_mask) & (max_gt_iou < 0.1)  # Excludes Known-halo [0.1, pos)
+        c_geo = torch.zeros_like(max_gt_iou)
+        dfl_reg = obj_logits.sum() * 0.0
+
+        if self.obj_neg_mode == "bce":
+            neg_mask = ~fg_mask
+            if neg_mask.any():
+                neg_bce = self.bce(obj_logits[neg_mask].float(), torch.zeros_like(obj_logits[neg_mask].float()))
+                loss_neg = self.alpha_bg * (obj_probs[neg_mask].detach().float().pow(2) * neg_bce).sum() / num_pos
+            else:
+                loss_neg = obj_logits.sum() * 0.0
+        elif self.obj_neg_mode == "ema_soft":
+            s_fg = self._update_and_score_ema(geo_feat, fg_mask)
+            c_geo = s_fg
+            ramp = min(self.epoch_progress / 0.10, 1.0) if self.epoch_progress > 0.0 else 0.5
+            soft_w = (1.0 - ramp * s_fg).clamp(0.0, 1.0).pow(self.neg_gamma)
+            if far_bg_mask.any():
+                neg_bce = self.bce(obj_logits[far_bg_mask].float(), torch.zeros_like(obj_logits[far_bg_mask].float()))
+                focal = obj_probs[far_bg_mask].detach().float()
+                loss_neg = self.alpha_bg * (soft_w[far_bg_mask] * focal * neg_bce).sum() / num_pos
+            else:
+                loss_neg = obj_logits.sum() * 0.0
+        else:  # "loop_geo" (default)
+            c_edge = self._compute_dfl_edge_sharpness(pred_dist)
+            c_stab = (
+                bbox_iou(pred_bboxes_first_px.detach().float(), pred_bboxes_px.detach().float(), xywh=False)
+                .squeeze(-1)
+                .clamp(0.0, 1.0)
+            )
+            c_geo = torch.sqrt((c_edge * c_stab).clamp_min(1e-8))
+            soft_w = (1.0 - c_geo).clamp(0.0, 1.0).pow(self.neg_gamma)
+
+            if far_bg_mask.any():
+                neg_bce = self.bce(obj_logits[far_bg_mask].float(), torch.zeros_like(obj_logits[far_bg_mask].float()))
+                focal = obj_probs[far_bg_mask].detach().float()
+                loss_neg = self.alpha_bg * (soft_w[far_bg_mask] * focal * neg_bce).sum() / num_pos
+            else:
+                loss_neg = obj_logits.sum() * 0.0
+
+            # Tiny uniform-entropy regularizer on confident low-obj background DFL logits
+            # to prevent spurious background DFL spikes in early training.
+            if self.use_dfl and self.dfl_bg_reg > 0.0:
+                conf_bg = far_bg_mask & (obj_probs.detach() < 0.1)
+                if conf_bg.any():
+                    bg_logits = pred_dist[conf_bg].float().view(-1, 4, self.reg_max)
+                    log_p = F.log_softmax(bg_logits, dim=-1)
+                    # KL(Uniform || p) up to constant = -mean(log_p)
+                    dfl_reg = self.dfl_bg_reg * (-log_p.mean() - math.log(self.reg_max)).clamp_min(0.0)
+
+        return loss_pos + loss_neg, c_geo, dfl_reg
+
+    def _compute_prototype_uniformity_loss(self, prototypes: torch.Tensor, mode: str) -> torch.Tensor:
+        """Compute hypersphere uniformity loss ``L_proto`` for Mode A learnable prototypes."""
+        if mode != "visual" or prototypes.shape[0] <= 1:
+            return prototypes.sum() * 0.0
+        w = F.normalize(prototypes.float(), dim=-1)
+        sim = torch.matmul(w, w.t())
+        nc = sim.shape[0]
+        eye_mask = ~torch.eye(nc, dtype=torch.bool, device=sim.device)
+        off_diag = sim[eye_mask]
+        return F.relu(off_diag - self.m_proto).pow(2).mean()
+
+    def forward(self, preds: dict[str, Any], batch: dict[str, Any]) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute total training loss and detached 6-component log vector.
+
+        Args:
+            preds (dict): Training output dictionary from ``OpenCodaHead``.
+            batch (dict): Ultralytics batch dict containing ``batch_idx``, ``cls``, ``bboxes``.
+
+        Returns:
+            (tuple[torch.Tensor, torch.Tensor]): ``(total_loss * batch_size, loss_items)``
+                where ``loss_items`` has shape ``[6]`` for ``(box, cls, obj, mono, open, proto)``.
+        """
+        steps_pred: list[dict[str, torch.Tensor]] = preds["steps"]
+        k_steps = len(steps_pred)
+        tau = preds["tau"]
+        prototypes = preds["prototypes"]
+        mode = preds.get("mode", "visual")
+
+        last_feats = steps_pred[-1]["feats"]
+        bs = last_feats[0].shape[0]
+        dtype = last_feats[0].dtype
+        device = last_feats[0].device
+        self.device = device
+
+        anchor_points, stride_tensor = make_anchors(last_feats, self.stride.to(device), 0.5)
+        imgsz = torch.tensor(last_feats[0].shape[2:], device=device, dtype=dtype) * self.stride[0].to(device)
+        scale_tensor = imgsz[[1, 0, 1, 0]]
+
+        targets = torch.cat((batch["batch_idx"].view(-1, 1), batch["cls"].view(-1, 1), batch["bboxes"]), 1).to(device)
+        targets = self._preprocess_targets(targets, bs, scale_tensor=scale_tensor)
+        gt_labels, gt_bboxes = targets.split((1, 4), 2)  # [B, M, 1], [B, M, 4]
+        mask_gt = gt_bboxes.sum(2, keepdim=True).gt_(0.0)
+
+        # Increasing Deep Supervision weights: w1=0.20, w2=0.80 for K=2 (prevents step-1 shortcut collapse)
+        if k_steps == 2:
+            step_weights = [0.20, 0.80]
+        else:
+            denom = float(k_steps * (k_steps + 1) // 2)
+            step_weights = [(t + 1) / denom for t in range(k_steps)]
+
+        # Pre-decode boxes for every step so step-1 boxes are available for loop_geo consistency.
+        decoded_grid = []
+        decoded_px = []
+        pred_dists = []
+        for s_pred in steps_pred:
+            pd = s_pred["box_dist"].permute(0, 2, 1).contiguous()  # [B, N, 4*R]
+            pb_grid = self._decode_boxes(anchor_points, pd)  # [B, N, 4]
+            pred_dists.append(pd)
+            decoded_grid.append(pb_grid)
+            decoded_px.append(pb_grid * stride_tensor)
+
+        # Compute final-step TAL assignment first to serve as the unified mask for L_mono & L_open.
+        last_sim = steps_pred[-1]["sim"]  # [B, N, Nc]
+        _, target_bboxes_last, target_scores_last, fg_mask_last, _ = self.assigner(
+            last_sim.detach().sigmoid(),
+            decoded_px[-1].detach().type(gt_bboxes.dtype),
+            anchor_points * stride_tensor,
+            gt_labels,
+            gt_bboxes,
+            mask_gt,
+        )
+
+        box_gain = getattr(self.hyp, "box", 7.5) if self.hyp is not None else 7.5
+        cls_gain = getattr(self.hyp, "cls", 0.5) if self.hyp is not None else 0.5
+        dfl_gain = getattr(self.hyp, "dfl", 1.5) if self.hyp is not None else 1.5
+
+        total_box = torch.zeros(1, device=device, dtype=torch.float32)
+        total_cls = torch.zeros(1, device=device, dtype=torch.float32)
+        total_obj = torch.zeros(1, device=device, dtype=torch.float32)
+
+        per_step_cls_elem: list[torch.Tensor] = []
+        per_step_box_elem: list[torch.Tensor] = []
+        last_max_gt_iou = None
+        last_c_geo = None
+
+        for t, s_pred in enumerate(steps_pred):
+            wt = step_weights[t]
+            sim_t = s_pred["sim"]
+            obj_logits_t = s_pred["obj_logits"]
+            obj_t = s_pred["obj"]
+            geo_feat_t = s_pred["geo_feat"]
+            pd_t = pred_dists[t]
+            pb_grid_t = decoded_grid[t]
+            pb_px_t = decoded_px[t]
+
+            if t == k_steps - 1:
+                target_bboxes_t = target_bboxes_last
+                target_scores_t = target_scores_last
+                fg_mask_t = fg_mask_last
+            else:
+                _, target_bboxes_t, target_scores_t, fg_mask_t, _ = self.assigner(
+                    sim_t.detach().sigmoid(),
+                    pb_px_t.detach().type(gt_bboxes.dtype),
+                    anchor_points * stride_tensor,
+                    gt_labels,
+                    gt_bboxes,
+                    mask_gt,
+                )
+
+            target_scores_sum = max(target_scores_t.sum(), 1.0)
+            cls_loss_t = self.bce(sim_t.float(), target_scores_t.float()).sum() / target_scores_sum
+
+            if fg_mask_t.sum():
+                l_iou, l_dfl = self.bbox_loss(
+                    pd_t,
+                    pb_grid_t,
+                    anchor_points,
+                    target_bboxes_t / stride_tensor,
+                    target_scores_t,
+                    target_scores_sum,
+                    fg_mask_t,
+                    imgsz,
+                    stride_tensor,
+                )
+            else:
+                l_iou = pd_t.sum() * 0.0
+                l_dfl = pd_t.sum() * 0.0
+
+            max_gt_iou_t = self._compute_max_gt_iou(pb_px_t, gt_bboxes, mask_gt)
+            loss_obj_t, c_geo_t, dfl_reg_t = self._compute_agnostic_obj_loss(
+                obj_logits=obj_logits_t,
+                obj_probs=obj_t,
+                pred_dist=pd_t,
+                pred_bboxes_px=pb_px_t,
+                pred_bboxes_first_px=decoded_px[0],
+                target_bboxes_px=target_bboxes_t,
+                fg_mask=fg_mask_t,
+                max_gt_iou=max_gt_iou_t,
+                geo_feat=geo_feat_t,
+            )
+
+            total_box = total_box + wt * (box_gain * l_iou.float() + dfl_gain * l_dfl.float() + dfl_reg_t)
+            total_cls = total_cls + wt * (cls_gain * cls_loss_t)
+            total_obj = total_obj + wt * loss_obj_t
+
+            # Per-anchor losses evaluated on the unified final-step positive mask for L_mono.
+            if fg_mask_last.any():
+                cls_elem = self.bce(sim_t[fg_mask_last].float(), target_scores_last[fg_mask_last].float()).mean(dim=-1)
+                box_elem = (
+                    1.0
+                    - bbox_iou(
+                        pb_px_t[fg_mask_last].float(), target_bboxes_last[fg_mask_last].float(), xywh=False, CIoU=True
+                    ).squeeze(-1)
+                )
+                per_step_cls_elem.append(cls_elem)
+                per_step_box_elem.append(box_elem)
+
+            if t == k_steps - 1:
+                last_max_gt_iou = max_gt_iou_t
+                last_c_geo = c_geo_t
+
+        # 2. Anti-collapse Monotonic Refinement Loss L_mono (t >= 2) + Known Energy Contraction L_contract
+        loss_mono = torch.zeros(1, device=device, dtype=torch.float32)
+        e_first = compute_free_energy(steps_pred[0].get("cos_logits", steps_pred[0]["sim"]), tau)
+        e_last = compute_free_energy(steps_pred[-1].get("cos_logits", steps_pred[-1]["sim"]), tau)
+
+        if k_steps >= 2 and self.lambda_mono > 0.0 and len(per_step_cls_elem) == k_steps:
+            for t in range(1, k_steps):
+                m_cls = F.relu(per_step_cls_elem[t] - per_step_cls_elem[t - 1].detach() + self.delta_cls).mean()
+                m_box = F.relu(per_step_box_elem[t] - per_step_box_elem[t - 1].detach() + self.delta_box).mean()
+                loss_mono = loss_mono + (m_cls + m_box)
+            loss_mono = loss_mono / float(k_steps - 1)
+            # Symmetric Known Energy Contraction: enforces E^(K) < sg(E^(1)) - delta_e on GT Known positives
+            if self.eta_contract > 0.0 and fg_mask_last.any():
+                l_contract = F.relu(e_last[fg_mask_last] - e_first[fg_mask_last].detach() + self.delta_e_contract).mean()
+                loss_mono = loss_mono + self.eta_contract * l_contract
+
+        # 3. Open-Set Anti-Collapse & Step-Wise Anti-Assimilation Loss L_open (post-warmup)
+        loss_open = torch.zeros(1, device=device, dtype=torch.float32)
+        pseudo_unk_count = 0
+
+        if self.lambda_open > 0.0 and self.epoch_progress >= self.warmup_ratio:
+            if fg_mask_last.any():
+                l_in = F.relu(e_last[fg_mask_last] - self.m_in).pow(2).mean()
+            else:
+                l_in = e_last.sum() * 0.0
+
+            obj_last_det = steps_pred[-1]["obj"].detach()
+            unk_mask = (obj_last_det > self.theta_obj) & (last_max_gt_iou < 0.1) & (~fg_mask_last)
+            if self.obj_neg_mode == "loop_geo" and last_c_geo is not None:
+                unk_mask = unk_mask & (last_c_geo > 0.35)
+
+            # Cap mined pseudo-unknowns to top-K per image by objectness to prevent background flood
+            if self.max_pseudo_unk_per_img > 0 and unk_mask.any():
+                masked_scores = torch.where(unk_mask, obj_last_det, torch.full_like(obj_last_det, -1.0))
+                k_cap = min(self.max_pseudo_unk_per_img, masked_scores.shape[1])
+                top_idx = torch.topk(masked_scores, k=k_cap, dim=1).indices
+                capped_mask = torch.zeros_like(unk_mask)
+                capped_mask.scatter_(1, top_idx, True)
+                unk_mask = unk_mask & capped_mask
+
+            pseudo_unk_count = int(unk_mask.sum().item())
+            if pseudo_unk_count > 0:
+                l_out = F.relu(self.m_out - e_last[unk_mask]).pow(2).mean()
+                l_anti_assim = (
+                    self.eta * F.relu(e_first[unk_mask] - e_last[unk_mask]).mean() if k_steps >= 2 else e_last.sum() * 0.0
+                )
+                loss_open = l_in + l_out + l_anti_assim
+            else:
+                loss_open = l_in
+
+        # 4. Prototype Hypersphere Uniformity Loss L_proto (Mode A only)
+        loss_proto = self._compute_prototype_uniformity_loss(prototypes, mode)
+
+        total_loss = (
+            total_box.reshape(())
+            + total_cls.reshape(())
+            + total_obj.reshape(())
+            + self.lambda_mono * loss_mono.reshape(())
+            + self.lambda_open * loss_open.reshape(())
+            + self.lambda_proto * loss_proto.reshape(())
+        )
+        loss_items = torch.stack(
+            [x.reshape(()) for x in (total_box, total_cls, total_obj, loss_mono, loss_open, loss_proto)]
+        ).detach()
+
+        # Diagnostics for monitoring collapse (drift D_bar) and Agnostic Obj health
+        with torch.no_grad():
+            cos_sim = (steps_pred[-1]["emb"].float() * steps_pred[0]["emb"].float()).sum(dim=-1).clamp(-1.0, 1.0)
+            mean_drift = float((1.0 - cos_sim).mean().item())
+            known_obj = float(steps_pred[-1]["obj"][fg_mask_last].mean().item()) if fg_mask_last.any() else 0.0
+            bg_mask = (~fg_mask_last) & (last_max_gt_iou < 0.1)
+            bg_obj = float(steps_pred[-1]["obj"][bg_mask].mean().item()) if bg_mask.any() else 0.0
+            self.last_diagnostics = {
+                "mean_drift": mean_drift,
+                "known_obj": known_obj,
+                "bg_obj": bg_obj,
+                "pseudo_unk_count": float(pseudo_unk_count),
+                "tau": float(tau.detach().item()),
+            }
+
+        return total_loss * bs, loss_items
