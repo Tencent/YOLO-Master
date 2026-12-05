@@ -303,7 +303,8 @@ def main() -> None:
     ckpt = torch.load(args.weights, map_location="cpu", weights_only=False)
     sd = ckpt.get("model") if args.no_ema else (ckpt.get("ema") or ckpt.get("model") or ckpt)
     sd = {k: v for k, v in sd.items() if not k.startswith("criterion.")}
-    src_nc = int(sd["model.22.prototypes"].shape[0]) if "model.22.prototypes" in sd else 365
+    proto_keys = [k for k in sd if k.endswith(".prototypes")]
+    src_nc = int(sd[proto_keys[0]].shape[0]) if proto_keys else 365
 
     model = LoopDetectionModel(args.cfg, nc=src_nc, verbose=False).to(device)
     model.load_state_dict(sd, strict=True)

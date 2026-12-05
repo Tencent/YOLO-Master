@@ -36,13 +36,24 @@ def _clean_category_name(name: str) -> str:
 
 
 @torch.no_grad()
-def encode_with_clip(names: list[str], model_name: str = "ViT-B/32", device: str = "cuda") -> torch.Tensor:
-    """Encode category names using OpenAI CLIP with prompt ensembling."""
+def encode_with_clip(
+    names: list[str],
+    model_name: str = "ViT-B/32",
+    ts_model: str = "",
+    device: str = "cuda",
+) -> torch.Tensor:
+    """Encode category names using OpenAI CLIP or a TorchScript MobileCLIP model with prompt ensembling."""
     import clip
 
     dev = device if (device == "cuda" and torch.cuda.is_available()) else "cpu"
-    model, _ = clip.load(model_name, device=dev)
-    model.eval()
+    if ts_model:
+        ts_enc = torch.jit.load(ts_model, map_location=dev)
+        ts_enc.eval()
+        encode_fn = lambda tok: ts_enc(tok)  # noqa: E731
+    else:
+        model, _ = clip.load(model_name, device=dev)
+        model.eval()
+        encode_fn = lambda tok: model.encode_text(tok)  # noqa: E731
 
     all_embs = []
     batch_size = 128
@@ -52,7 +63,7 @@ def encode_with_clip(names: list[str], model_name: str = "ViT-B/32", device: str
         for tmpl in PROMPT_TEMPLATES:
             texts = [tmpl.format(_clean_category_name(n)) for n in chunk]
             tokens = clip.tokenize(texts, truncate=True).to(dev)
-            feat = F.normalize(model.encode_text(tokens).float(), dim=-1)
+            feat = F.normalize(encode_fn(tokens).float(), dim=-1)
             chunk_acc = feat if chunk_acc is None else (chunk_acc + feat)
         chunk_emb = F.normalize(chunk_acc / float(len(PROMPT_TEMPLATES)), dim=-1)
         all_embs.append(chunk_emb.cpu())
@@ -61,10 +72,11 @@ def encode_with_clip(names: list[str], model_name: str = "ViT-B/32", device: str
 
 def main() -> None:
     """CLI entrypoint for offline CLIP prototype generation."""
-    parser = argparse.ArgumentParser(description="Encode COCO/Objects365/LVIS category names with CLIP.")
+    parser = argparse.ArgumentParser(description="Encode COCO/Objects365/LVIS category names with CLIP/MobileCLIP.")
     parser.add_argument("--ann-json", type=Path, required=True, help="Path to COCO/O365/LVIS annotation JSON.")
     parser.add_argument("--out", type=Path, required=True, help="Output .pt file path.")
     parser.add_argument("--clip-model", type=str, default="ViT-B/32", help="CLIP architecture (default ViT-B/32).")
+    parser.add_argument("--ts-model", type=str, default="", help="Optional TorchScript text encoder (e.g. mobileclip2_b.ts).")
     parser.add_argument("--device", type=str, default="cuda")
     args = parser.parse_args()
 
@@ -74,7 +86,7 @@ def main() -> None:
     cat_ids = [int(c["id"]) for c in cats]
     freqs = [str(c.get("frequency", "")) for c in cats]
 
-    embs = encode_with_clip(names, model_name=args.clip_model, device=args.device)
+    embs = encode_with_clip(names, model_name=args.clip_model, ts_model=args.ts_model, device=args.device)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     torch.save(
         {
@@ -82,7 +94,7 @@ def main() -> None:
             "names": names,
             "cat_ids": cat_ids,
             "frequencies": freqs,
-            "clip_model": args.clip_model,
+            "clip_model": args.ts_model or args.clip_model,
         },
         args.out,
     )
