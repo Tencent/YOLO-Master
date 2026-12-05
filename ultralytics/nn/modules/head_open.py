@@ -29,6 +29,7 @@ from .conv import Conv, DWConv
 
 TAU_MIN = 1.0
 TAU_MAX = 12.0
+TAU_MAX_TEXT = 30.0
 
 
 def compute_free_energy(sim_logits: torch.Tensor, tau: torch.Tensor | float) -> torch.Tensor:
@@ -41,7 +42,7 @@ def compute_free_energy(sim_logits: torch.Tensor, tau: torch.Tensor | float) -> 
     Returns:
         (torch.Tensor): Free energy tensor of shape ``[B, N]`` in FP32.
     """
-    tau_f = torch.as_tensor(tau, device=sim_logits.device, dtype=torch.float32).clamp(TAU_MIN, TAU_MAX)
+    tau_f = torch.as_tensor(tau, device=sim_logits.device, dtype=torch.float32).clamp(TAU_MIN, TAU_MAX_TEXT)
     return -torch.logsumexp(sim_logits.float(), dim=-1) / tau_f
 
 
@@ -160,6 +161,7 @@ class OpenCodaHead(nn.Module):
         embed_dim: int = 128,
         reg_max: int = 16,
         mode: str = "visual",
+        text_dim: int = 0,
         ch: tuple[int, ...] | list[int] = (192, 192, 192),
     ) -> None:
         """Initialize OpenCodaHead with structurally decoupled Box, Obj, and Sem branches."""
@@ -167,8 +169,12 @@ class OpenCodaHead(nn.Module):
         if mode not in {"visual", "text"}:
             raise ValueError(f"OpenCodaHead mode must be 'visual' or 'text', got {mode!r}")
 
+        if isinstance(text_dim, (list, tuple)):
+            ch = text_dim
+            text_dim = 0
         self.nc = int(nc)
         self.embed_dim = int(embed_dim)
+        self.text_dim = int(text_dim) if int(text_dim) > 0 else self.embed_dim
         self.reg_max = int(reg_max)
         self.mode = mode
         self.nl = len(ch)
@@ -210,9 +216,13 @@ class OpenCodaHead(nn.Module):
             )
             for x in ch
         )
+        # Optional lightweight visual-to-text projection (e.g., 128 -> 512 for CLIP/SigLIP Mode B, +65K params)
+        self.text_proj = (
+            nn.Linear(self.embed_dim, self.text_dim, bias=False) if self.text_dim != self.embed_dim else None
+        )
 
-        # 4. Dual-mode prototype bank + clamped temperature tau in [1.0, 30.0].
-        init_proto = F.normalize(torch.randn(self.nc, self.embed_dim), dim=-1)
+        # 4. Dual-mode prototype bank + clamped temperature tau in [1.0, 12.0].
+        init_proto = F.normalize(torch.randn(self.nc, self.text_dim), dim=-1)
         if self.mode == "visual":
             self.prototypes = nn.Parameter(init_proto)
         else:
@@ -225,8 +235,9 @@ class OpenCodaHead(nn.Module):
 
     @property
     def tau(self) -> torch.Tensor:
-        """Return temperature ``tau`` strictly clamped to ``[1.0, 30.0]``."""
-        return self.logit_scale.exp().clamp(TAU_MIN, TAU_MAX)
+        """Return temperature ``tau`` strictly clamped to ``[1.0, 12.0]`` (Mode A) or ``[1.0, 30.0]`` (Mode B)."""
+        t_max = TAU_MAX_TEXT if self.mode == "text" else TAU_MAX
+        return self.logit_scale.exp().clamp(TAU_MIN, t_max)
 
     def get_normalized_prototypes(self) -> torch.Tensor:
         """Return L2-normalized known-class prototypes ``[Nc, D]``."""
@@ -237,11 +248,11 @@ class OpenCodaHead(nn.Module):
         """Load offline CLIP/SigLIP text prototypes (Mode B zero-shot class swapping).
 
         Args:
-            text_embeddings (torch.Tensor): Text embeddings of shape ``[Nc, D]``.
+            text_embeddings (torch.Tensor): Text embeddings of shape ``[Nc, text_dim]``.
         """
-        if text_embeddings.ndim != 2 or text_embeddings.shape[1] != self.embed_dim:
+        if text_embeddings.ndim != 2 or text_embeddings.shape[1] != self.text_dim:
             raise ValueError(
-                f"Expected text_embeddings of shape [Nc, {self.embed_dim}], got {tuple(text_embeddings.shape)}"
+                f"Expected text_embeddings of shape [Nc, {self.text_dim}], got {tuple(text_embeddings.shape)}"
             )
         normed = F.normalize(text_embeddings.detach().float(), dim=-1).to(
             device=self.prototypes.device, dtype=self.prototypes.dtype
@@ -289,7 +300,10 @@ class OpenCodaHead(nn.Module):
         emb = torch.cat(embs, dim=1)  # [B, N, D]
         geo_feat = torch.cat(geo_feats, dim=1)  # [B, N, C_obj]
         obj_logits = torch.cat(obj_logits_list, dim=1)  # [B, N]
-        cos_logits = torch.matmul(emb.float(), w_norm.float().t()) * tau.float()
+        emb_match = (
+            F.normalize(self.text_proj(emb).float(), dim=-1) if self.text_proj is not None else emb.float()
+        )
+        cos_logits = torch.matmul(emb_match, w_norm.float().t()) * tau.float()
         sim = (cos_logits + self.cls_bias.float()).to(dtype=emb.dtype)
         cos_logits = cos_logits.to(dtype=emb.dtype)
         obj = torch.sigmoid(obj_logits.float()).to(dtype=emb.dtype)

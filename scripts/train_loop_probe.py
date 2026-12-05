@@ -41,6 +41,7 @@ from ultralytics.data.utils import check_det_dataset
 from ultralytics.nn.tasks import LoopDetectionModel
 from ultralytics.utils.metrics_open import compute_auroc_fpr95, compute_obj_health_stats, compute_owod_metrics
 from ultralytics.utils.ops import xywh2xyxy
+from ultralytics.utils.torch_utils import ModelEMA
 
 
 def _setup_ddp() -> tuple[int, int, int, torch.device]:
@@ -224,7 +225,23 @@ def main() -> None:
     parser.add_argument("--lr0", type=float, default=1e-3)
     parser.add_argument("--weight-decay", type=float, default=5e-4)
     parser.add_argument("--eval-interval", type=int, default=10)
+    parser.add_argument("--close-mosaic", type=int, default=15, help="Disable mosaic for final N epochs.")
+    parser.add_argument("--p-step3", type=float, default=0.0, help="Probability of sampling K=3 per batch for TTS.")
+    parser.add_argument("--use-ema", action="store_true", help="Enable ModelEMA weight smoothing.")
     parser.add_argument("--amp-dtype", type=str, default="bf16", choices=["bf16", "fp16", "fp32"])
+    parser.add_argument(
+        "--text-prototypes",
+        type=str,
+        default="",
+        help="Optional Mode B offline CLIP/SigLIP text prototype .pt file (expects 'embeddings' [Nc, D]).",
+    )
+    parser.add_argument(
+        "--weights",
+        type=str,
+        default="",
+        help="Optional checkpoint .pt to load initial weights from (skips mismatched prototype shapes).",
+    )
+    parser.add_argument("--log-steps", type=int, default=500, help="Print intra-epoch progress every N steps.")
     parser.add_argument("--save-dir", type=Path, default=Path("runs/loop_probe/default"))
     args = parser.parse_args()
 
@@ -247,16 +264,35 @@ def main() -> None:
     )
 
     val_loader = None
+    has_open_val = "val_open_labels" in data_dict
     open_labels_dir = Path(data_dict.get("path", Path(args.data).parent)) / data_dict.get(
         "val_open_labels", "labels/val2017_open"
     )
-    if is_main:
+    if is_main and (has_open_val or open_labels_dir.exists()) and open_labels_dir.exists():
         val_dataset = build_yolo_dataset(
             cfg=hyp, img_path=data_dict["val"], batch=per_gpu_batch, data=data_dict, mode="val", rect=False, stride=32
         )
         val_loader = build_dataloader(val_dataset, batch=per_gpu_batch, workers=args.workers, shuffle=False, rank=-1)
 
     model = LoopDetectionModel(args.cfg, nc=nc, verbose=is_main, obj_neg_mode=args.obj_neg_mode).to(device)
+    if args.weights:
+        ckpt = torch.load(args.weights, map_location="cpu", weights_only=False)
+        sd = ckpt.get("ema") or ckpt.get("model") or ckpt
+        cur_sd = model.state_dict()
+        filtered = {k: v for k, v in sd.items() if k in cur_sd and cur_sd[k].shape == v.shape}
+        missing, unexpected = model.load_state_dict(filtered, strict=False)
+        if is_main:
+            print(f"[Weights] Loaded {len(filtered)}/{len(cur_sd)} tensors from {args.weights} (missing={len(missing)})")
+    if args.text_prototypes:
+        proto_blob = torch.load(args.text_prototypes, map_location="cpu", weights_only=False)
+        text_emb = proto_blob["embeddings"] if isinstance(proto_blob, dict) else proto_blob
+        if text_emb.shape[0] != nc:
+            raise ValueError(
+                f"Text prototype count ({text_emb.shape[0]}) != dataset nc ({nc}) in {args.text_prototypes}"
+            )
+        model.model[-1].set_text_prototypes(text_emb.to(device))
+        if is_main:
+            print(f"[Mode B] Loaded frozen text prototypes {tuple(text_emb.shape)} from {args.text_prototypes}")
     model.set_loop_steps(args.num_steps)
     model.args = hyp
     model.criterion = model.init_criterion()
@@ -274,14 +310,24 @@ def main() -> None:
     use_amp = device.type == "cuda" and args.amp_dtype != "fp32"
     amp_dtype = torch.bfloat16 if args.amp_dtype == "bf16" else torch.float16
     scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda" and args.amp_dtype == "fp16"))
+    ema = ModelEMA(model) if (is_main and args.use_ema) else None
 
     log_file = args.save_dir / "probe_metrics.jsonl"
+    mosaic_closed = False
 
     for epoch in range(args.epochs):
         t0 = time.time()
         raw_model = _unwrap(ddp_model)
         raw_model.set_epoch_progress(epoch, args.epochs)
         ddp_model.train()
+
+        # Close Mosaic augmentation for the final N epochs (standard YOLO convergence boost)
+        if args.close_mosaic > 0 and not mosaic_closed and epoch >= (args.epochs - args.close_mosaic):
+            if hasattr(train_dataset, "close_mosaic"):
+                train_dataset.close_mosaic(hyp)
+                mosaic_closed = True
+                if is_main:
+                    print(f"[Epoch {epoch + 1:03d}] Closing Mosaic augmentation for final {args.close_mosaic} epochs.")
 
         if world_size > 1 and hasattr(train_loader, "sampler") and hasattr(train_loader.sampler, "set_epoch"):
             train_loader.sampler.set_epoch(epoch)
@@ -302,6 +348,20 @@ def main() -> None:
             batch["img"] = batch["img"].to(device, non_blocking=True).float() / 255.0
             optimizer.zero_grad(set_to_none=True)
 
+            # Optional stochastic K=3 sampling (synchronized across DDP ranks) for smooth Test-Time Scaling
+            step_k = args.num_steps
+            if args.p_step3 > 0.0 and args.num_steps == 2:
+                flag = torch.tensor(
+                    [1 if (is_main and torch.rand(1).item() < args.p_step3) else 0],
+                    device=device,
+                    dtype=torch.int32,
+                )
+                if world_size > 1:
+                    dist.broadcast(flag, src=0)
+                if int(flag.item()) == 1:
+                    step_k = 3
+            raw_model.set_loop_steps(step_k)
+
             with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
                 preds = ddp_model(batch["img"])
                 loss, loss_items = raw_model.criterion(preds, batch)
@@ -311,9 +371,23 @@ def main() -> None:
             torch.nn.utils.clip_grad_norm_(ddp_model.parameters(), max_norm=10.0)
             scaler.step(optimizer)
             scaler.update()
+            if ema is not None:
+                ema.update(raw_model)
 
             running_items += loss_items.to(device)
             n_steps += 1
+            if is_main and args.log_steps > 0 and (n_steps % args.log_steps == 0):
+                cur = (running_items / n_steps).cpu().tolist()
+                diag_s = getattr(raw_model.criterion, "last_diagnostics", {})
+                elapsed = time.time() - t0
+                print(
+                    f"  [E{epoch + 1:03d} step {n_steps}/{len(train_loader)}] t={elapsed:.0f}s "
+                    f"box={cur[0]:.3f} cls={cur[1]:.3f} obj={cur[2]:.3f} mono={cur[3]:.3f} "
+                    f"open={cur[4]:.3f} drift={diag_s.get('mean_drift', 0.0):.4f} "
+                    f"tau={diag_s.get('tau', 0.0):.2f}",
+                    flush=True,
+                )
+        raw_model.set_loop_steps(args.num_steps)
 
         avg_items = (running_items / max(n_steps, 1)).cpu().tolist()
         dt = time.time() - t0
@@ -333,13 +407,24 @@ def main() -> None:
                 **diag,
             }
 
-            if val_loader is not None and ((epoch + 1) % args.eval_interval == 0 or (epoch + 1) == args.epochs):
+            should_save = ((epoch + 1) % args.eval_interval == 0) or ((epoch + 1) == args.epochs)
+            if val_loader is not None and should_save:
+                eval_model = ema.ema if ema is not None else raw_model
+                eval_model.set_loop_steps(args.num_steps)
                 val_metrics = evaluate_open_probe(
-                    raw_model, val_loader, open_labels_dir=open_labels_dir, device=device, imgsz=args.imgsz
+                    eval_model, val_loader, open_labels_dir=open_labels_dir, device=device, imgsz=args.imgsz
                 )
                 record.update({f"val_{k}": v for k, v in val_metrics.items()})
-                ckpt_path = args.save_dir / f"epoch_{epoch + 1:03d}.pt"
-                torch.save({"epoch": epoch + 1, "model": raw_model.state_dict(), "args": vars(args)}, ckpt_path)
+
+            if should_save:
+                ckpt_payload = {
+                    "epoch": epoch + 1,
+                    "model": raw_model.state_dict(),
+                    "ema": ema.ema.state_dict() if ema is not None else None,
+                    "args": {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
+                }
+                torch.save(ckpt_payload, args.save_dir / f"epoch_{epoch + 1:03d}.pt")
+                torch.save(ckpt_payload, args.save_dir / "last.pt")
 
             with log_file.open("a", encoding="utf-8") as f:
                 f.write(json.dumps(record) + "\n")

@@ -174,7 +174,13 @@ def evaluate_checkpoint(
     model = LoopDetectionModel(cfg, nc=nc, verbose=False).to(device)
     model.set_loop_steps(num_steps)
     state = torch.load(ckpt, map_location=device, weights_only=False)
-    model.load_state_dict(state["model"] if isinstance(state, dict) and "model" in state else state, strict=False)
+    if isinstance(state, dict) and "ema" in state and state["ema"] is not None:
+        sd = state["ema"]
+    elif isinstance(state, dict) and "model" in state:
+        sd = state["model"]
+    else:
+        sd = state
+    model.load_state_dict(sd, strict=False)
     model.eval()
 
     iou_thresholds = np.linspace(0.50, 0.95, 10, dtype=np.float32)

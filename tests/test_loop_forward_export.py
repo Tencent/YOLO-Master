@@ -207,3 +207,46 @@ def test_metrics_open_sanity():
     assert health["known_obj_mean"] == pytest.approx(0.8)
     assert health["unknown_obj_mean"] == pytest.approx(0.5)
     assert health["bg_obj_mean"] == pytest.approx(0.02)
+
+
+def test_mode_b_open_vocab_clip_prototypes_and_swap():
+    """Verify Mode B (text_dim=512) trains with frozen CLIP prototypes and swaps to COCO/LVIS zero-shot."""
+    model = LoopDetectionModel("ultralytics/cfg/models/loop/yolo_master_loop_ov_s.yaml", nc=365, verbose=False)
+    head = model.model[-1]
+    assert head.mode == "text"
+    assert head.text_dim == 512
+    assert head.text_proj is not None
+
+    # Load 365-class Objects365 text prototypes and verify train + backward pass
+    o365_proto = torch.randn(365, 512)
+    head.set_text_prototypes(o365_proto)
+    x = torch.randn(1, 3, 256, 256)
+    model.train()
+    preds = model(x)
+    assert preds["steps"][-1]["sim"].shape == (1, 1344, 365)
+
+    criterion = model.init_criterion()
+    criterion.set_epoch_progress(5, 10)  # Past warmup
+    batch = {
+        "batch_idx": torch.tensor([0.0]),
+        "cls": torch.tensor([[42.0]]),
+        "bboxes": torch.tensor([[0.5, 0.5, 0.25, 0.25]]),
+    }
+    loss, items = criterion(preds, batch)
+    assert torch.isfinite(loss)
+    assert items[5].item() == pytest.approx(0.0)  # L_proto disabled in Mode B
+    loss.backward()
+
+    # Zero-shot prototype swap: 365 -> 80 (COCO) and 365 -> 1203 (LVIS)
+    model.eval()
+    with torch.no_grad():
+        head.set_text_prototypes(torch.randn(80, 512))
+        out_coco = model(x)
+        assert out_coco["sim_last"].shape == (1, 1344, 80)
+        assert out_coco["preds"].shape == (1, 84, 1344)
+
+        head.set_text_prototypes(torch.randn(1203, 512))
+        out_lvis = model(x)
+        assert out_lvis["sim_last"].shape == (1, 1344, 1203)
+        assert out_lvis["preds"].shape == (1, 1207, 1344)
+        assert torch.isfinite(out_lvis["U_unk"]).all()

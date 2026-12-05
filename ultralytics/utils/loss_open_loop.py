@@ -62,20 +62,20 @@ class OpenLoopLoss(nn.Module):
         model: nn.Module,
         obj_neg_mode: str = "loop_geo",
         lambda_mono: float = 1.0,
-        lambda_open: float = 0.6,
+        lambda_open: float = 0.25,
         lambda_proto: float = 0.1,
         warmup_ratio: float = 0.20,
         theta_obj: float = 0.65,
         m_in: float = -0.75,
         m_out: float = -0.40,
-        eta: float = 3.0,
+        eta: float = 1.5,
         eta_contract: float = 0.3,
         delta_e_contract: float = 0.05,
         m_proto: float = 0.1,
         delta_cls: float = 0.01,
         delta_box: float = 0.01,
         neg_gamma: float = 2.0,
-        alpha_bg: float = 2.0,
+        alpha_bg: float = 3.5,
         dfl_bg_reg: float = 0.01,
         max_pseudo_unk_per_img: int = 10,
         tal_topk: int = 10,
@@ -488,7 +488,7 @@ class OpenLoopLoss(nn.Module):
         pseudo_unk_count = 0
 
         if self.lambda_open > 0.0 and self.epoch_progress >= self.warmup_ratio:
-            if fg_mask_last.any():
+            if mode == "visual" and fg_mask_last.any():
                 l_in = F.relu(e_last[fg_mask_last] - self.m_in).pow(2).mean()
             else:
                 l_in = e_last.sum() * 0.0
@@ -509,7 +509,11 @@ class OpenLoopLoss(nn.Module):
 
             pseudo_unk_count = int(unk_mask.sum().item())
             if pseudo_unk_count > 0:
-                l_out = F.relu(self.m_out - e_last[unk_mask]).pow(2).mean()
+                l_out = (
+                    F.relu(self.m_out - e_last[unk_mask]).pow(2).mean()
+                    if mode == "visual"
+                    else e_last.sum() * 0.0
+                )
                 l_anti_assim = (
                     self.eta * F.relu(e_first[unk_mask] - e_last[unk_mask]).mean() if k_steps >= 2 else e_last.sum() * 0.0
                 )
