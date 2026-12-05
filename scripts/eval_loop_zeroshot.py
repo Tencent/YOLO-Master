@@ -86,7 +86,14 @@ def _resolve_img_path(img_info: dict[str, Any], img_dir: Path) -> Path:
                     return cand
 
     img_id = int(img_info["id"])
-    for sub in (f"{img_id:012d}.jpg", f"val2017/{img_id:012d}.jpg", f"train2017/{img_id:012d}.jpg"):
+    for sub in (
+        f"{img_id:012d}.jpg",
+        f"val2017/{img_id:012d}.jpg",
+        f"train2017/{img_id:012d}.jpg",
+        f"val/{img_id:012d}.jpg",
+        f"train/{img_id:012d}.jpg",
+        f"test/{img_id:012d}.jpg",
+    ):
         cand = img_dir / sub
         if cand.exists():
             return cand
@@ -295,6 +302,7 @@ def main() -> None:
 
     ckpt = torch.load(args.weights, map_location="cpu", weights_only=False)
     sd = ckpt.get("model") if args.no_ema else (ckpt.get("ema") or ckpt.get("model") or ckpt)
+    sd = {k: v for k, v in sd.items() if not k.startswith("criterion.")}
     src_nc = int(sd["model.22.prototypes"].shape[0]) if "model.22.prototypes" in sd else 365
 
     model = LoopDetectionModel(args.cfg, nc=src_nc, verbose=False).to(device)
