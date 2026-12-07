@@ -318,3 +318,39 @@ def test_mobileclip2_fastvit_v2_backbone_and_feedback():
         out = model(x)
         assert out["preds"].shape == (1, 84, 1344)
         assert torch.isfinite(out["U_unk"]).all()
+
+
+def test_dynamic_batch_vocabulary_and_stal():
+    """Verify Dynamic Batch Vocabulary (nc=5000 -> M=64) + STAL small-target boost + RepRTA backward."""
+    model = LoopDetectionModel("ultralytics/cfg/models/loop/yolo_master_loop_ov_m_v2.yaml", nc=5000, verbose=False)
+    head = model.model[-1]
+    head.set_text_prototypes(torch.randn(5000, 512))
+    criterion = model.init_criterion()
+    criterion.stal_small_boost = 1.0
+
+    # Batch with 1 tiny GT box (<32x32 px) and 1 medium GT box using high class IDs
+    active_ids = torch.tensor(sorted({42, 4999} | set(range(100, 162))), dtype=torch.long)
+    head.set_active_classes(active_ids)
+
+    x = torch.randn(1, 3, 256, 256)
+    model.train()
+    preds = model(x)
+    assert preds["steps"][-1]["sim"].shape[-1] == len(active_ids)
+
+    batch = {
+        "batch_idx": torch.tensor([0.0, 0.0]),
+        "cls": torch.tensor([[42.0], [4999.0]]),
+        "bboxes": torch.tensor([[0.25, 0.25, 0.06, 0.06], [0.7, 0.7, 0.3, 0.3]]),
+        "active_class_ids": active_ids,
+    }
+    loss, _ = criterion(preds, batch)
+    assert torch.isfinite(loss)
+    loss.backward()
+    assert head.text_adapter[-1].weight.grad is not None and head.text_adapter[-1].weight.grad.abs().sum() > 0
+
+    # Clear active classes and verify full-vocab eval works cleanly
+    head.set_active_classes(None)
+    model.eval()
+    with torch.no_grad():
+        out = model(x)
+        assert out["sim_last"].shape[-1] == 5000

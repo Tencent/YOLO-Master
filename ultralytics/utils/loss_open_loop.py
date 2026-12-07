@@ -115,6 +115,7 @@ class OpenLoopLoss(nn.Module):
         self.alpha_bg = float(alpha_bg)
         self.dfl_bg_reg = float(dfl_bg_reg)
         self.max_pseudo_unk_per_img = int(max_pseudo_unk_per_img)
+        self.stal_small_boost: float = 0.0
 
         self.epoch_progress: float = 0.0  # Updated by trainer callback via set_epoch_progress
         self.ema_momentum: float = 0.99
@@ -350,6 +351,18 @@ class OpenLoopLoss(nn.Module):
         gt_labels, gt_bboxes = targets.split((1, 4), 2)  # [B, M, 1], [B, M, 4]
         mask_gt = gt_bboxes.sum(2, keepdim=True).gt_(0.0)
 
+        # Dynamic Batch Vocabulary remapping (when OpenCodaHead.set_active_classes() is active)
+        active_ids = batch.get("active_class_ids", None)
+        if active_ids is not None:
+            active_ids = active_ids.to(device=device, dtype=torch.long)
+            self.assigner.num_classes = int(active_ids.numel())
+            if gt_labels.numel() > 0:
+                local_cls = torch.searchsorted(active_ids, gt_labels.long().clamp_min(0))
+                local_cls = local_cls.clamp(0, max(int(active_ids.numel()) - 1, 0)).to(gt_labels.dtype)
+                gt_labels = torch.where(mask_gt.bool(), local_cls, torch.zeros_like(gt_labels))
+        else:
+            self.assigner.num_classes = self.nc
+
         # Increasing Deep Supervision weights: w1=0.20, w2=0.80 for K=2 (prevents step-1 shortcut collapse)
         if k_steps == 2:
             step_weights = [0.20, 0.80]
@@ -415,6 +428,15 @@ class OpenLoopLoss(nn.Module):
                     gt_bboxes,
                     mask_gt,
                 )
+
+            # Optional STAL small-target progressive boost (upweights < 32x32 px GT anchors in cls & box loss)
+            if self.stal_small_boost > 0.0 and fg_mask_t.any():
+                wh_t = (target_bboxes_t[..., 2:4] - target_bboxes_t[..., 0:2]).clamp_min(0.0)
+                area_t = wh_t[..., 0] * wh_t[..., 1]  # [B, N] in pixel^2
+                small_w = 1.0 + self.stal_small_boost * ((1024.0 - area_t) / 1024.0).clamp(0.0, 1.0)
+                target_scores_t = target_scores_t * torch.where(
+                    fg_mask_t, small_w, torch.ones_like(small_w)
+                ).unsqueeze(-1)
 
             target_scores_sum = max(target_scores_t.sum(), 1.0)
             cls_loss_t = self.bce(sim_t.float(), target_scores_t.float()).sum() / target_scores_sum

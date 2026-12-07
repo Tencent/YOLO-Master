@@ -257,6 +257,18 @@ def main() -> None:
         default=1.0,
         help="LR multiplier for pretrained vision backbone (e.g., 0.2 for MobileCLIP2-S0).",
     )
+    parser.add_argument(
+        "--dynamic-vocab",
+        type=int,
+        default=0,
+        help="Dynamic batch vocabulary size M (e.g. 128) for Region-Text Grounding; 0 disables.",
+    )
+    parser.add_argument(
+        "--stal-small-boost",
+        type=float,
+        default=0.0,
+        help="STAL small-target (<32x32 px) progressive weight boost in OpenLoopLoss (e.g. 1.0).",
+    )
     parser.add_argument("--save-dir", type=Path, default=Path("runs/loop_probe/default"))
     args = parser.parse_args()
 
@@ -332,6 +344,7 @@ def main() -> None:
     model.criterion = model.init_criterion()
     model.criterion.lambda_mono = float(args.lambda_mono)
     model.criterion.eta = float(args.eta_anti_assim)
+    model.criterion.stal_small_boost = float(args.stal_small_boost)
     if args.freeze_obj:
         model.criterion.alpha_bg = 0.0
 
@@ -420,9 +433,32 @@ def main() -> None:
                     step_k = 3
             raw_model.set_loop_steps(step_k)
 
+            # Optional Dynamic Batch Vocabulary (eliminates false-negative synonym suppression & scales to 50K+ classes)
+            if args.dynamic_vocab > 0 and args.dynamic_vocab < nc:
+                pos_cls = batch["cls"].view(-1).long()
+                pos_cls = pos_cls[(pos_cls >= 0) & (pos_cls < nc)].unique()
+                n_neg = max(0, int(args.dynamic_vocab) - int(pos_cls.numel()))
+                if n_neg > 0:
+                    neg_cand = torch.randint(0, nc, (n_neg * 2 + 16,), dtype=torch.long)
+                    if pos_cls.numel() > 0:
+                        neg_cand = neg_cand[~torch.isin(neg_cand, pos_cls)]
+                    neg_cls = neg_cand.unique()[:n_neg]
+                    active_ids = torch.cat([pos_cls, neg_cls]).unique().sort().values
+                else:
+                    active_ids = pos_cls.sort().values
+                if active_ids.numel() == 0:
+                    active_ids = torch.arange(min(int(args.dynamic_vocab), nc), dtype=torch.long)
+                raw_model.model[-1].set_active_classes(active_ids.to(device))
+                batch["active_class_ids"] = active_ids
+            else:
+                raw_model.model[-1].set_active_classes(None)
+                batch.pop("active_class_ids", None)
+
             with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
                 preds = ddp_model(batch["img"])
                 loss, loss_items = raw_model.criterion(preds, batch)
+
+            raw_model.model[-1].set_active_classes(None)
 
             scaler.scale(loss).backward()
             scaler.unscale_(optimizer)

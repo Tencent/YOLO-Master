@@ -258,9 +258,17 @@ class OpenCodaHead(nn.Module):
         t_max = TAU_MAX_TEXT if self.mode == "text" else TAU_MAX
         return self.logit_scale.exp().clamp(TAU_MIN, t_max)
 
+    def set_active_classes(self, active_ids: torch.Tensor | None) -> None:
+        """Restrict training forward pass to a dynamic subset of class indices ``[M]``."""
+        self._active_class_ids = active_ids
+
     def get_normalized_prototypes(self) -> torch.Tensor:
-        """Return L2-normalized known-class prototypes ``[Nc, D]`` (with optional RepRTA residual adaptation)."""
-        w = F.normalize(self.prototypes.float(), dim=-1)
+        """Return L2-normalized known-class prototypes ``[M, D]`` (with optional RepRTA residual adaptation)."""
+        protos = self.prototypes
+        active_ids = getattr(self, "_active_class_ids", None)
+        if active_ids is not None:
+            protos = protos[active_ids.to(device=protos.device, dtype=torch.long)]
+        w = F.normalize(protos.float(), dim=-1)
         if self.text_adapter is not None and self.text_adapter_scale is not None:
             delta = self.text_adapter(w)
             w = F.normalize(w + self.text_adapter_scale.float() * delta, dim=-1)
