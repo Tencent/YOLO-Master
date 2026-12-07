@@ -470,3 +470,79 @@ class UnsharedLoopBlock(nn.Module):
             h = self.step_blocks[step].forward_step(h, f0, step=0)
             step_outputs.append(h)
         return {"f0": f0, "steps": step_outputs}
+
+
+class MobileCLIP2Backbone(nn.Module):
+    """Pretrained MobileCLIP2 FastViT (e.g. ``fastvit_mci0``) vision-language Prelude backbone.
+
+    Loads Apple's DataCompDR vision-language pretrained ``MobileCLIP2-S0`` weights losslessly
+    into a ``timm`` multi-scale ``features_only`` pyramid returning ``[P3/8, P4/16, P5/32]``
+    projected to a unified hidden channel width ``out_channels`` for ``SharedLoopBlock``.
+
+    Args:
+        model_name (str): ``timm`` FastViT model name (default ``"fastvit_mci0"``).
+        out_channels (int): Unified output channel width ``C`` for ``[P3, P4, P5]``.
+        ckpt_path (str): Optional path to Apple ``mobileclip2_s0.pt`` checkpoint.
+    """
+
+    PRESET_CKPTS: dict[str, str] = {
+        "mobileclip2_s0": "/comp_robot/home/xu.lin/ckpts/MobileCLIP2-S0/mobileclip2_s0.pt",
+        "mobileclip2_s2": "/comp_robot/home/xu.lin/ckpts/MobileCLIP2-S2/mobileclip2_s2.pt",
+        "mobileclip2_s4": "/comp_robot/home/xu.lin/ckpts/MobileCLIP2-S4/mobileclip2_s4.pt",
+    }
+
+    def __init__(
+        self,
+        model_name: str = "fastvit_mci0",
+        out_channels: int = 256,
+        ckpt_path: str = "",
+    ) -> None:
+        """Initialize MobileCLIP2Backbone with optional lossless pretrained weight loading."""
+        super().__init__()
+        import os
+        from pathlib import Path
+
+        import timm
+
+        self.model_name = str(model_name)
+        self.out_channels = int(out_channels)
+        self.backbone = timm.create_model(self.model_name, pretrained=False, features_only=True, out_indices=(1, 2, 3))
+
+        resolved_ckpt = os.environ.get("MOBILECLIP2_CKPT") or self.PRESET_CKPTS.get(str(ckpt_path), str(ckpt_path))
+        self.loaded_tensors = 0
+        if resolved_ckpt and Path(resolved_ckpt).exists():
+            from timm.models.fastvit import checkpoint_filter_fn
+
+            ckpt = torch.load(resolved_ckpt, map_location="cpu", weights_only=False)
+            sd = ckpt.get("state_dict", ckpt) if isinstance(ckpt, dict) else ckpt
+            vis_sd = {k.replace("image_encoder.model.", ""): v for k, v in sd.items() if k.startswith("image_encoder.model.")}
+            if vis_sd:
+                base = timm.create_model(self.model_name, pretrained=False)
+                filt = checkpoint_filter_fn(vis_sd, base)
+                base.load_state_dict(filt, strict=False)
+                b_sd = base.state_dict()
+                f_sd = self.backbone.state_dict()
+                remapped = {}
+                for k, v in b_sd.items():
+                    fk = k.replace("stem.", "stem_").replace("stages.", "stages_")
+                    if fk in f_sd and f_sd[fk].shape == v.shape:
+                        remapped[fk] = v
+                    elif k in f_sd and f_sd[k].shape == v.shape:
+                        remapped[k] = v
+                self.backbone.load_state_dict(remapped, strict=False)
+                self.loaded_tensors = len(remapped)
+
+        in_chs = list(self.backbone.feature_info.channels())
+        self.projs = nn.ModuleList(
+            nn.Sequential(
+                nn.Conv2d(int(ci), self.out_channels, 1, bias=False),
+                nn.BatchNorm2d(self.out_channels, eps=1e-3, momentum=0.03),
+                nn.SiLU(),
+            )
+            for ci in in_chs
+        )
+
+    def forward(self, x: torch.Tensor) -> list[torch.Tensor]:
+        """Extract ``[P3/8, P4/16, P5/32]`` features projected to ``out_channels``."""
+        feats = self.backbone(x)
+        return [proj(f) for proj, f in zip(self.projs, feats)]

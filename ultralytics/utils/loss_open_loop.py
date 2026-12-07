@@ -118,8 +118,9 @@ class OpenLoopLoss(nn.Module):
 
         self.epoch_progress: float = 0.0  # Updated by trainer callback via set_epoch_progress
         self.ema_momentum: float = 0.99
-        self.register_buffer("ema_mu", torch.empty(0, device=device))
-        self.register_buffer("ema_var", torch.empty(0, device=device))
+        c_geo = int(m.cv_obj_out[0].in_channels) if hasattr(m, "cv_obj_out") else 96
+        self.register_buffer("ema_mu", torch.zeros(c_geo, device=device))
+        self.register_buffer("ema_var", torch.ones(c_geo, device=device))
         self.ema_initialized: bool = False
 
         self.assigner = TaskAlignedAssigner(

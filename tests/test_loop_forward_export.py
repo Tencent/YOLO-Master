@@ -289,3 +289,32 @@ def test_v2_closed_loop_feedback_and_reprta_folding():
         assert head.text_adapter is None
         out_after = model(x)["preds"]
     assert (out_before - out_after).abs().max().item() < 1e-5
+
+
+def test_mobileclip2_fastvit_v2_backbone_and_feedback():
+    """Verify MobileCLIP2-S0 (fastvit_mci0) Prelude backbone + V2 Closed-Loop Feedback."""
+    pytest.importorskip("timm")
+    model = LoopDetectionModel("ultralytics/cfg/models/loop/yolo_master_loop_fastvit_v2.yaml", nc=80, verbose=False)
+    head = model.model[-1]
+    head.set_text_prototypes(torch.randn(80, 512))
+    x = torch.randn(1, 3, 256, 256)
+    model.train()
+    preds = model(x)
+    assert len(preds["steps"]) == 2
+    criterion = model.init_criterion()
+    batch = {
+        "batch_idx": torch.tensor([0.0]),
+        "cls": torch.tensor([[3.0]]),
+        "bboxes": torch.tensor([[0.5, 0.5, 0.25, 0.25]]),
+    }
+    loss, _ = criterion(preds, batch)
+    assert torch.isfinite(loss)
+    loss.backward()
+    assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in model.model[0].parameters())
+    assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in model.model[1].fb_convs.parameters())
+
+    model.eval()
+    with torch.no_grad():
+        out = model(x)
+        assert out["preds"].shape == (1, 84, 1344)
+        assert torch.isfinite(out["U_unk"]).all()

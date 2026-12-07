@@ -32,6 +32,7 @@ from ultralytics.nn.modules import (
     OBB26,
     OpenCodaHead,
     PSA,
+    MobileCLIP2Backbone,
     SharedLoopBlock,
     UnsharedLoopBlock,
     SPP,
@@ -2636,6 +2637,8 @@ def parse_model(d, ch, verbose=True):
                     m.legacy = legacy
         elif m is SemanticSegment:
             args.append([ch[x] for x in f])  # nc, ch tuple
+        elif m is MobileCLIP2Backbone:
+            c2 = [int(args[1])] * 3
         elif m in (SharedLoopBlock, UnsharedLoopBlock):
             in_ch = [ch[x] for x in f] if isinstance(f, list) else ch[f]
             c2 = [int(args[0])] * len(in_ch)

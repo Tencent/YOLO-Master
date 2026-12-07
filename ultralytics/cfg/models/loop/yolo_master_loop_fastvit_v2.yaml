@@ -1,0 +1,14 @@
+# YOLO-Master-Loop-FastViT-V2 (MobileCLIP2-S0 Vision-Language Pretrained Backbone + V2 Closed-Loop Feedback)
+# Architecture: MobileCLIP2-S0 (fastvit_mci0, 11.46M VL-pretrained) -> SharedLoopBlock (C=256, K=2, V2 Feedback) -> OpenCodaHead (256->512)
+# Deployable via MobileOne single-branch Conv+BN fusion + Step-Private BN fusion.
+
+nc: 365
+scales:
+  s: [1.0, 1.0, 1024]
+
+backbone:
+  - [-1, 1, MobileCLIP2Backbone, ["fastvit_mci0", 256, "mobileclip2_s0"]] # 0: [P3/8, P4/16, P5/32]
+
+head:
+  - [-1, 1, SharedLoopBlock, [256, 2, 2, 4, True]] # 1: C=256, K=2, max_steps=2, V2 Closed-Loop Feedback
+  - [-1, 1, OpenCodaHead, [nc, 256, 16, "text", 512, False]] # 2: Strictly Frozen MobileCLIP2-B (Zero-Shot Safe)

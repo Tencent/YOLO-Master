@@ -251,6 +251,12 @@ def main() -> None:
         action="store_true",
         help="Freeze Agnostic Objectness head (cv_obj_feat/cv_obj_out) for Uni-OWD adaptation.",
     )
+    parser.add_argument(
+        "--backbone-lr-scale",
+        type=float,
+        default=1.0,
+        help="LR multiplier for pretrained vision backbone (e.g., 0.2 for MobileCLIP2-S0).",
+    )
     parser.add_argument("--save-dir", type=Path, default=Path("runs/loop_probe/default"))
     args = parser.parse_args()
 
@@ -338,7 +344,27 @@ def main() -> None:
     else:
         ddp_model = model
 
-    optimizer = torch.optim.AdamW(ddp_model.parameters(), lr=args.lr0, weight_decay=args.weight_decay)
+    if args.backbone_lr_scale != 1.0:
+        bb_params, other_params = [], []
+        for name, p in ddp_model.named_parameters():
+            if not p.requires_grad:
+                continue
+            if ".model.0.backbone." in name or name.startswith("model.0.backbone."):
+                bb_params.append(p)
+            else:
+                other_params.append(p)
+        param_groups = [
+            {"params": bb_params, "lr": args.lr0 * args.backbone_lr_scale, "lr_scale": float(args.backbone_lr_scale)},
+            {"params": other_params, "lr": args.lr0, "lr_scale": 1.0},
+        ]
+        optimizer = torch.optim.AdamW(param_groups, lr=args.lr0, weight_decay=args.weight_decay)
+        if is_main:
+            print(
+                f"[Optimizer] Differential LR enabled: {len(bb_params)} backbone tensors "
+                f"(scale={args.backbone_lr_scale}), {len(other_params)} neck/head tensors (scale=1.0)."
+            )
+    else:
+        optimizer = torch.optim.AdamW(ddp_model.parameters(), lr=args.lr0, weight_decay=args.weight_decay)
     use_amp = device.type == "cuda" and args.amp_dtype != "fp32"
     amp_dtype = torch.bfloat16 if args.amp_dtype == "bf16" else torch.float16
     scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda" and args.amp_dtype == "fp16"))
@@ -371,7 +397,7 @@ def main() -> None:
             progress = float(epoch - 3) / float(max(args.epochs - 3, 1))
             lr = args.lr0 * (0.01 + 0.99 * 0.5 * (1.0 + math.cos(math.pi * progress)))
         for pg in optimizer.param_groups:
-            pg["lr"] = lr
+            pg["lr"] = lr * pg.get("lr_scale", 1.0)
 
         running_items = torch.zeros(6, device=device)
         n_steps = 0
