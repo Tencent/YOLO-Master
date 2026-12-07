@@ -250,3 +250,42 @@ def test_mode_b_open_vocab_clip_prototypes_and_swap():
         assert out_lvis["sim_last"].shape == (1, 1344, 1203)
         assert out_lvis["preds"].shape == (1, 1207, 1344)
         assert torch.isfinite(out_lvis["U_unk"]).all()
+
+
+def test_v2_closed_loop_feedback_and_reprta_folding():
+    """Verify V2 Closed-Loop Predictive-Coding Feedback + Zero-Cost RepRTA gradient flow & fusion."""
+    model = LoopDetectionModel("ultralytics/cfg/models/loop/yolo_master_loop_ov_m_v2.yaml", nc=80, verbose=False)
+    loop_block = model.get_loop_block()
+    head = model.model[-1]
+    assert loop_block is not None and loop_block.use_feedback and loop_block.fb_convs is not None
+    assert head.use_reprta and head.text_adapter is not None
+
+    head.set_text_prototypes(torch.randn(80, 512))
+    x = torch.randn(1, 3, 256, 256)
+    model.train()
+    preds = model(x)
+    assert len(preds["steps"]) == 2
+    criterion = model.init_criterion()
+    batch = {
+        "batch_idx": torch.tensor([0.0]),
+        "cls": torch.tensor([[7.0]]),
+        "bboxes": torch.tensor([[0.5, 0.5, 0.3, 0.3]]),
+    }
+    loss, _ = criterion(preds, batch)
+    assert torch.isfinite(loss)
+    loss.backward()
+
+    # Verify gradients reach BOTH closed-loop feedback convs AND RepRTA text adapter
+    assert any(c.weight.grad is not None and c.weight.grad.abs().sum() > 0 for c in loop_block.fb_convs)
+    assert head.text_adapter[-1].weight.grad is not None and head.text_adapter[-1].weight.grad.abs().sum() > 0
+
+    # Perturb RepRTA weights and verify fuse_text_adapter() is numerically identical with 0 extra params
+    with torch.no_grad():
+        head.text_adapter[-1].weight.fill_(0.02)
+    model.eval()
+    with torch.no_grad():
+        out_before = model(x)["preds"].clone()
+        head.fuse_text_adapter()
+        assert head.text_adapter is None
+        out_after = model(x)["preds"]
+    assert (out_before - out_after).abs().max().item() < 1e-5

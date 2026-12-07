@@ -242,6 +242,15 @@ def main() -> None:
         help="Optional checkpoint .pt to load initial weights from (skips mismatched prototype shapes).",
     )
     parser.add_argument("--log-steps", type=int, default=500, help="Print intra-epoch progress every N steps.")
+    parser.add_argument("--lambda-mono", type=float, default=1.0, help="Weight for L_mono (set 0.0 for ablation).")
+    parser.add_argument("--eta-anti-assim", type=float, default=1.5, help="Weight for L_open anti-assimilation term.")
+    parser.add_argument("--disable-f0", action="store_true", help="Ablation: disable Prelude F0 input injection for t>=2.")
+    parser.add_argument("--shared-bn", action="store_true", help="Ablation: force Shared BN across all loop steps.")
+    parser.add_argument(
+        "--freeze-obj",
+        action="store_true",
+        help="Freeze Agnostic Objectness head (cv_obj_feat/cv_obj_out) for Uni-OWD adaptation.",
+    )
     parser.add_argument("--save-dir", type=Path, default=Path("runs/loop_probe/default"))
     args = parser.parse_args()
 
@@ -294,8 +303,31 @@ def main() -> None:
         if is_main:
             print(f"[Mode B] Loaded frozen text prototypes {tuple(text_emb.shape)} from {args.text_prototypes}")
     model.set_loop_steps(args.num_steps)
+    if args.disable_f0 or args.shared_bn:
+        from ultralytics.nn.modules.loop import SharedLoopBlock, StepPrivateBN
+
+        for mod in model.modules():
+            if args.disable_f0 and isinstance(mod, SharedLoopBlock):
+                mod.disable_input_injection = True
+            if args.shared_bn and isinstance(mod, StepPrivateBN):
+                mod.force_shared_bn = True
+        if is_main:
+            print(f"[Ablation] disable_f0={args.disable_f0}, shared_bn={args.shared_bn}")
+    if args.freeze_obj:
+        head = model.model[-1]
+        for attr in ("cv_obj_feat", "cv_obj_out"):
+            sub = getattr(head, attr, None)
+            if sub is not None:
+                for p in sub.parameters():
+                    p.requires_grad = False
+        if is_main:
+            print("[Uni-OWD] Froze cv_obj_feat & cv_obj_out to preserve pretrained universal objectness.")
     model.args = hyp
     model.criterion = model.init_criterion()
+    model.criterion.lambda_mono = float(args.lambda_mono)
+    model.criterion.eta = float(args.eta_anti_assim)
+    if args.freeze_obj:
+        model.criterion.alpha_bg = 0.0
 
     if world_size > 1:
         ddp_model: torch.nn.Module = DDP(

@@ -162,6 +162,7 @@ class OpenCodaHead(nn.Module):
         reg_max: int = 16,
         mode: str = "visual",
         text_dim: int = 0,
+        use_reprta: bool = False,
         ch: tuple[int, ...] | list[int] = (192, 192, 192),
     ) -> None:
         """Initialize OpenCodaHead with structurally decoupled Box, Obj, and Sem branches."""
@@ -172,9 +173,14 @@ class OpenCodaHead(nn.Module):
         if isinstance(text_dim, (list, tuple)):
             ch = text_dim
             text_dim = 0
+            use_reprta = False
+        elif isinstance(use_reprta, (list, tuple)):
+            ch = use_reprta
+            use_reprta = False
         self.nc = int(nc)
         self.embed_dim = int(embed_dim)
         self.text_dim = int(text_dim) if int(text_dim) > 0 else self.embed_dim
+        self.use_reprta = bool(use_reprta)
         self.reg_max = int(reg_max)
         self.mode = mode
         self.nl = len(ch)
@@ -220,6 +226,19 @@ class OpenCodaHead(nn.Module):
         self.text_proj = (
             nn.Linear(self.embed_dim, self.text_dim, bias=False) if self.text_dim != self.embed_dim else None
         )
+        # Optional zero-inference-cost RepRTA residual text adapter (folded into prototypes at deployment)
+        if self.mode == "text" and self.use_reprta:
+            self.text_adapter: nn.Module | None = nn.Sequential(
+                nn.Linear(self.text_dim, self.text_dim, bias=False),
+                nn.LayerNorm(self.text_dim),
+                nn.SiLU(),
+                nn.Linear(self.text_dim, self.text_dim, bias=False),
+            )
+            nn.init.zeros_(self.text_adapter[-1].weight)
+            self.text_adapter_scale = nn.Parameter(torch.tensor(0.1))
+        else:
+            self.text_adapter = None
+            self.text_adapter_scale = None
 
         # 4. Dual-mode prototype bank + clamped temperature tau in [1.0, 12.0].
         init_proto = F.normalize(torch.randn(self.nc, self.text_dim), dim=-1)
@@ -240,8 +259,25 @@ class OpenCodaHead(nn.Module):
         return self.logit_scale.exp().clamp(TAU_MIN, t_max)
 
     def get_normalized_prototypes(self) -> torch.Tensor:
-        """Return L2-normalized known-class prototypes ``[Nc, D]``."""
-        return F.normalize(self.prototypes.float(), dim=-1).to(dtype=self.prototypes.dtype)
+        """Return L2-normalized known-class prototypes ``[Nc, D]`` (with optional RepRTA residual adaptation)."""
+        w = F.normalize(self.prototypes.float(), dim=-1)
+        if self.text_adapter is not None and self.text_adapter_scale is not None:
+            delta = self.text_adapter(w)
+            w = F.normalize(w + self.text_adapter_scale.float() * delta, dim=-1)
+        return w.to(dtype=self.prototypes.dtype)
+
+    @torch.no_grad()
+    def fuse_text_adapter(self) -> None:
+        """Fold RepRTA text adapter into ``self.prototypes`` for zero-overhead inference deployment."""
+        if self.text_adapter is None:
+            return
+        fused = self.get_normalized_prototypes().detach()
+        if isinstance(self.prototypes, nn.Parameter):
+            self.prototypes = nn.Parameter(fused, requires_grad=False)
+        else:
+            self.register_buffer("prototypes", fused)
+        self.text_adapter = None
+        self.text_adapter_scale = None
 
     @torch.no_grad()
     def set_text_prototypes(self, text_embeddings: torch.Tensor) -> None:
@@ -344,17 +380,23 @@ class OpenCodaHead(nn.Module):
         if isinstance(loop_out, dict) and "steps" in loop_out:
             step_pyramids: list[list[torch.Tensor]] = loop_out["steps"]
             f0 = loop_out.get("f0")
+            precomputed_sem_obj: list[dict[str, torch.Tensor] | None] | None = loop_out.get("precomputed_sem_obj")
         else:
             step_pyramids = [loop_out]
             f0 = loop_out
+            precomputed_sem_obj = None
 
         k_steps = len(step_pyramids)
         last_feats = step_pyramids[-1]
 
         if self.training:
             steps_pred = []
-            for feats in step_pyramids:
-                sem_obj = self.forward_sem_obj(feats)
+            for t_idx, feats in enumerate(step_pyramids):
+                sem_obj = (
+                    precomputed_sem_obj[t_idx]
+                    if (precomputed_sem_obj is not None and t_idx < len(precomputed_sem_obj) and precomputed_sem_obj[t_idx] is not None)
+                    else self.forward_sem_obj(feats)
+                )
                 box = self.forward_box(feats)
                 steps_pred.append(
                     {
@@ -378,8 +420,17 @@ class OpenCodaHead(nn.Module):
             }
 
         # Evaluation mode: Sem/Obj on t=1 and t=K; Box ONLY on final exit step t=K.
-        first_sem_obj = self.forward_sem_obj(step_pyramids[0])
-        last_sem_obj = first_sem_obj if k_steps == 1 else self.forward_sem_obj(last_feats)
+        first_sem_obj = (
+            precomputed_sem_obj[0]
+            if (precomputed_sem_obj is not None and len(precomputed_sem_obj) > 0 and precomputed_sem_obj[0] is not None)
+            else self.forward_sem_obj(step_pyramids[0])
+        )
+        if k_steps == 1:
+            last_sem_obj = first_sem_obj
+        elif precomputed_sem_obj is not None and len(precomputed_sem_obj) >= k_steps and precomputed_sem_obj[-1] is not None:
+            last_sem_obj = precomputed_sem_obj[-1]
+        else:
+            last_sem_obj = self.forward_sem_obj(last_feats)
         last_box = self.forward_box(last_feats)
         dbox = self.decode_boxes(last_box["box_dist"], last_feats)  # [B, 4, N]
 

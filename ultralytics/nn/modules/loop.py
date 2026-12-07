@@ -42,7 +42,9 @@ class StepPrivateBN(nn.Module):
         )
 
     def get_bn(self, step: int) -> nn.BatchNorm2d:
-        """Return the BatchNorm2d module corresponding to ``step`` (0-indexed)."""
+        """Return the BatchNorm2d module corresponding to ``step`` (or shared slot 0 if ablated)."""
+        if getattr(self, "force_shared_bn", False):
+            return self.bns[0]
         idx = min(max(int(step), 0), self.max_steps - 1)
         return self.bns[idx]
 
@@ -260,13 +262,18 @@ class SharedLoopBlock(nn.Module):
         num_steps: int = 2,
         max_steps: int = 3,
         num_heads: int = 4,
+        use_feedback: bool = False,
         ch: list[int] | tuple[int, ...] | None = None,
     ) -> None:
         """Initialize SharedLoopBlock with asymmetric scale operators and Step-Private BN."""
         super().__init__()
+        if isinstance(use_feedback, (list, tuple)):
+            ch = use_feedback
+            use_feedback = False
         self.channels = int(channels)
         self.num_steps = int(num_steps)
         self.max_steps = max(int(max_steps), self.num_steps)
+        self.use_feedback = bool(use_feedback)
 
         # Optional 1x1 alignment if Prelude outputs differ from unified channel width C.
         if ch is not None and any(int(ci) != self.channels for ci in ch):
@@ -305,6 +312,18 @@ class SharedLoopBlock(nn.Module):
         self.step_film = StepFiLM(self.channels, num_scales=3, embed_dim=64)
         self.gates = nn.ModuleList(_DenseSoftGate(self.channels, max_steps=self.max_steps) for _ in range(3))
 
+        # 5. Optional V2 Closed-Loop Predictive-Coding Feedback: injects [sg(O^(t-1)), sg(E^(t-1))]
+        #    via zero-initialized 1x1 Conv (<0.01G FLOPs) for smooth warm-start from V1 checkpoints.
+        if self.use_feedback:
+            self.fb_convs: nn.ModuleList | None = nn.ModuleList(
+                nn.Conv2d(2, self.channels, 1, bias=True) for _ in range(3)
+            )
+            for conv in self.fb_convs:
+                nn.init.zeros_(conv.weight)
+                nn.init.zeros_(conv.bias)
+        else:
+            self.fb_convs = None
+
     def prepare_anchors(self, feats: list[torch.Tensor]) -> list[torch.Tensor]:
         """Project Prelude features to unified hidden width ``C`` if needed."""
         if self.in_proj is None:
@@ -316,6 +335,7 @@ class SharedLoopBlock(nn.Module):
         h_prev: list[torch.Tensor],
         f0: list[torch.Tensor],
         step: int,
+        feedback: list[torch.Tensor] | None = None,
     ) -> list[torch.Tensor]:
         """Execute a single recurrent refinement step ``step`` (0-indexed).
 
@@ -323,17 +343,28 @@ class SharedLoopBlock(nn.Module):
             h_prev (list[torch.Tensor]): Previous hidden pyramid ``[P3, P4, P5]``.
             f0 (list[torch.Tensor]): Read-only Prelude anchor pyramid ``[P3_0, P4_0, P5_0]``.
             step (int): 0-indexed loop iteration.
+            feedback (list[torch.Tensor] | None): Optional V2 closed-loop predictive-coding maps
+                ``[B, 2, H_l, W_l]`` carrying ``[sg(O^(t-1)), sg(E^(t-1))]`` for each scale.
 
         Returns:
             (list[torch.Tensor]): Updated hidden pyramid ``[P3_t, P4_t, P5_t]``.
         """
         h3, h4, h5 = h_prev
-        f3, f4, f5 = f0
+        if getattr(self, "disable_input_injection", False) and step > 0:
+            f3 = torch.zeros_like(h3)
+            f4 = torch.zeros_like(h4)
+            f5 = torch.zeros_like(h5)
+        else:
+            f3, f4, f5 = f0
 
-        # 1. Prelude anchor injection
+        # 1. Prelude anchor injection (+ optional V2 predictive-coding uncertainty feedback)
         x3 = h3 + self.w0_p3 * f3
         x4 = self.inj_p4(torch.cat([h4, f4], dim=1), step=step)
         x5 = self.inj_p5(torch.cat([h5, f5], dim=1), step=step)
+        if self.fb_convs is not None and feedback is not None:
+            x3 = x3 + self.fb_convs[0](feedback[0].to(dtype=x3.dtype))
+            x4 = x4 + self.fb_convs[1](feedback[1].to(dtype=x4.dtype))
+            x5 = x5 + self.fb_convs[2](feedback[2].to(dtype=x5.dtype))
 
         # 2. Asymmetric scale processing + top-down / bottom-up context bridge
         d5 = self.op_p5(x5, step=step)

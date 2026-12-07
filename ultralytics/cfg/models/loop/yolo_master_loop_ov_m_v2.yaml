@@ -1,0 +1,26 @@
+# YOLO-Master-Loop-OV-M V2 (10.47M params + Closed-Loop Predictive-Coding Feedback + Zero-Cost RepRTA)
+# Architecture: 0.75-width Prelude -> SharedLoopBlock (C=256, K=2, use_feedback=True) -> OpenCodaHead (256->512, use_reprta=True)
+# Inference cost: <0.01G FLOPs feedback + 0 extra params/FLOPs after RepRTA folding into W_known
+
+nc: 365
+scales:
+  s: [0.50, 0.75, 1024]
+
+backbone:
+  - [-1, 1, Conv, [64, 3, 2]] # 0-P1/2
+  - [-1, 1, Conv, [128, 3, 2]] # 1-P2/4
+  - [-1, 2, C3k2, [256, False, 0.25]] # 2
+  - [-1, 1, Conv, [256, 3, 2]] # 3-P3/8
+  - [-1, 2, C3k2, [512, False, 0.25]] # 4-P3_raw
+  - [-1, 1, Conv, [512, 3, 2]] # 5-P4/16
+  - [-1, 2, C3k2, [512, True]] # 6-P4_raw
+  - [-1, 1, Conv, [640, 3, 2]] # 7-P5/32
+  - [-1, 2, C3k2, [640, True]] # 8
+  - [-1, 1, SPPF, [640, 5]] # 9-P5_raw
+
+head:
+  - [4, 1, Conv, [344, 1, 1]] # 10-P3_0 (256)
+  - [6, 1, Conv, [344, 1, 1]] # 11-P4_0 (256)
+  - [9, 1, Conv, [344, 1, 1]] # 12-P5_0 (256)
+  - [[10, 11, 12], 1, SharedLoopBlock, [256, 2, 2, 4, True]] # 13: V2 Closed-Loop Feedback [sg(O^(t-1)), sg(E^(t-1))]
+  - [-1, 1, OpenCodaHead, [nc, 256, 16, "text", 512, True]] # 14: V2 Zero-Cost RepRTA Residual Text Adapter

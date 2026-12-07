@@ -151,6 +151,7 @@ def _compute_ap_101(rec: np.ndarray, prec: np.ndarray) -> float:
 def _evaluate_lvis_federated(
     ann_data: dict[str, Any],
     detections: list[dict[str, Any]],
+    max_per_cat: int = 0,
 ) -> dict[str, float]:
     """Evaluate LVIS v1 federated AP (AP, AP50, AP75, AP_r, AP_c, AP_f) without requiring lvis-api."""
     # Map image_id -> sets of annotated/not_exhaustive/neg category ids
@@ -208,6 +209,8 @@ def _evaluate_lvis_federated(
             continue
 
         preds.sort(key=lambda x: -x[0])
+        if max_per_cat > 0:
+            preds = preds[:max_per_cat]
         n_p = len(preds)
         tp = np.zeros((len(iou_thrs), n_p), dtype=np.float64)
         fp = np.zeros((len(iou_thrs), n_p), dtype=np.float64)
@@ -289,9 +292,21 @@ def main() -> None:
     parser.add_argument("--max-det", type=int, default=300)
     parser.add_argument("--score-mode", type=str, default="obj_cls", choices=["obj_cls", "cls", "obj_sqrt_cls"])
     parser.add_argument("--no-ema", action="store_true")
+    parser.add_argument(
+        "--lvis-minival",
+        action="store_true",
+        help="Evaluate on standard LVIS minival (4,809 val2017 images, aligned with YOLOE/YOLO-World/GLIP).",
+    )
+    parser.add_argument(
+        "--fixed-ap",
+        action="store_true",
+        help="Use Fixed AP protocol (top-10,000 detections per category globally, default max_det=1000/img).",
+    )
     parser.add_argument("--max-images", type=int, default=0, help="Optional subset limit for quick smoke checks.")
     parser.add_argument("--save-json", type=Path, default=None)
     args = parser.parse_args()
+    if args.fixed_ap and args.max_det == 300:
+        args.max_det = 1000
 
     device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
 
@@ -316,8 +331,17 @@ def main() -> None:
         ann_data = json.load(f)
 
     images = ann_data["images"]
+    if args.dataset == "lvis" and args.lvis_minival:
+        images = [im for im in images if "/val2017/" in im.get("coco_url", "")]
     if args.max_images > 0:
         images = images[: args.max_images]
+    if len(images) != len(ann_data["images"]):
+        kept_ids = {int(im["id"]) for im in images}
+        ann_data = {
+            **ann_data,
+            "images": images,
+            "annotations": [a for a in ann_data["annotations"] if int(a["image_id"]) in kept_ids],
+        }
 
     dataset = _EvalImageDataset(images, args.img_dir, imgsz=args.imgsz)
     loader = DataLoader(dataset, batch_size=args.batch, shuffle=False, num_workers=args.workers, pin_memory=True)
@@ -440,7 +464,9 @@ def main() -> None:
                 }
             )
     else:
-        metrics.update(_evaluate_lvis_federated(ann_data, detections))
+        metrics["lvis_split"] = "minival" if args.lvis_minival else "val"
+        metrics["fixed_ap"] = bool(args.fixed_ap)
+        metrics.update(_evaluate_lvis_federated(ann_data, detections, max_per_cat=(10000 if args.fixed_ap else 0)))
 
     print(json.dumps(metrics, indent=2))
     if args.save_json is not None:
