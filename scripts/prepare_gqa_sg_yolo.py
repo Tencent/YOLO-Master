@@ -27,6 +27,7 @@ def _write_split(
     labels_dir: Path,
     name_to_idx: dict[str, int],
     list_file: Path,
+    include_attr_phrases: bool = False,
 ) -> dict[str, int]:
     """Convert one GQA scene graph split into YOLO label files + image list."""
     labels_dir.mkdir(parents=True, exist_ok=True)
@@ -45,9 +46,6 @@ def _write_split(
         lines: list[str] = []
         for obj in info.get("objects", {}).values():
             name = obj.get("name", "").strip().lower()
-            cid = name_to_idx.get(name)
-            if cid is None:
-                continue
             bx = float(obj.get("x", 0))
             by = float(obj.get("y", 0))
             bw = float(obj.get("w", 0))
@@ -64,7 +62,22 @@ def _write_split(
                 continue
             cx = (x1 + x2) * 0.5 / w
             cy = (y1 + y2) * 0.5 / h
-            lines.append(f"{cid} {cx:.6f} {cy:.6f} {nw:.6f} {nh:.6f}")
+
+            # Prefer rich attribute+noun phrase when available; also keep bare noun if distinct
+            cids: list[int] = []
+            if include_attr_phrases:
+                for attr in obj.get("attributes", [])[:1]:
+                    a = attr.strip().lower()
+                    if a and a != name:
+                        pcid = name_to_idx.get(f"{a} {name}")
+                        if pcid is not None:
+                            cids.append(pcid)
+            ncid = name_to_idx.get(name)
+            if ncid is not None and ncid not in cids:
+                cids.append(ncid)
+
+            for cid in cids:
+                lines.append(f"{cid} {cx:.6f} {cy:.6f} {nw:.6f} {nh:.6f}")
 
         if not lines:
             continue
@@ -82,7 +95,13 @@ def main() -> None:
     parser.add_argument("--sg-zip", type=Path, required=True)
     parser.add_argument("--img-dir", type=Path, required=True)
     parser.add_argument("--out-dir", type=Path, required=True)
-    parser.add_argument("--min-boxes", type=int, default=10, help="Minimum train boxes per category.")
+    parser.add_argument("--min-boxes", type=int, default=10, help="Minimum train boxes per bare noun.")
+    parser.add_argument(
+        "--include-attr-phrases",
+        action="store_true",
+        help="Also extract 'attribute + noun' open-vocabulary phrases (e.g. 'wooden chair').",
+    )
+    parser.add_argument("--min-phrase-boxes", type=int, default=5, help="Minimum train boxes per attr+noun phrase.")
     args = parser.parse_args()
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
@@ -90,14 +109,24 @@ def main() -> None:
         train_sg = json.loads(zf.read("train_sceneGraphs.json"))
         val_sg = json.loads(zf.read("val_sceneGraphs.json"))
 
-    counts: Counter[str] = Counter()
+    noun_counts: Counter[str] = Counter()
+    phrase_counts: Counter[str] = Counter()
     for info in train_sg.values():
         for obj in info.get("objects", {}).values():
             name = obj.get("name", "").strip().lower()
-            if name:
-                counts[name] += 1
+            if not name:
+                continue
+            noun_counts[name] += 1
+            if args.include_attr_phrases:
+                for attr in obj.get("attributes", [])[:1]:
+                    a = attr.strip().lower()
+                    if a and a != name:
+                        phrase_counts[f"{a} {name}"] += 1
 
-    kept_names = sorted(name for name, cnt in counts.items() if cnt >= args.min_boxes)
+    kept_set = {name for name, cnt in noun_counts.items() if cnt >= args.min_boxes}
+    if args.include_attr_phrases:
+        kept_set |= {p for p, cnt in phrase_counts.items() if cnt >= args.min_phrase_boxes}
+    kept_names = sorted(kept_set)
     name_to_idx = {name: idx for idx, name in enumerate(kept_names)}
 
     # Write COCO-compatible categories JSON for encode_clip_prototypes.py
@@ -105,10 +134,23 @@ def main() -> None:
     cats_path = args.out_dir / "gqa_categories.json"
     cats_path.write_text(json.dumps(cats_json), encoding="utf-8")
 
-    # Ultralytics maps .../images/<id>.jpg -> .../labels/<id>.txt automatically
-    labels_dir = args.img_dir.parent / "labels"
-    train_stats = _write_split(train_sg, args.img_dir, labels_dir, name_to_idx, args.out_dir / "train.txt")
-    val_stats = _write_split(val_sg, args.img_dir, labels_dir, name_to_idx, args.out_dir / "val.txt")
+    # Write labels under out_dir/labels and symlink images if out_dir != img_dir.parent
+    if args.out_dir.resolve() != args.img_dir.parent.resolve():
+        img_link = args.out_dir / "images"
+        if not img_link.exists() and not img_link.is_symlink():
+            img_link.symlink_to(args.img_dir.resolve())
+        img_dir_use = img_link
+        labels_dir = args.out_dir / "labels"
+    else:
+        img_dir_use = args.img_dir
+        labels_dir = args.img_dir.parent / "labels"
+
+    train_stats = _write_split(
+        train_sg, img_dir_use, labels_dir, name_to_idx, args.out_dir / "train.txt", args.include_attr_phrases
+    )
+    val_stats = _write_split(
+        val_sg, img_dir_use, labels_dir, name_to_idx, args.out_dir / "val.txt", args.include_attr_phrases
+    )
 
     yaml_lines = [
         f"path: {args.out_dir.resolve()}",
@@ -123,7 +165,11 @@ def main() -> None:
     yaml_path = args.out_dir / "gqa_sg.yaml"
     yaml_path.write_text("\n".join(yaml_lines) + "\n", encoding="utf-8")
 
-    print(f"[GQA-SG] Categories kept (>={args.min_boxes} boxes): {len(kept_names)} / {len(counts)}")
+    print(
+        f"[GQA-SG] Vocab kept: {len(kept_names)} "
+        f"(nouns>={args.min_boxes}: {sum(v >= args.min_boxes for v in noun_counts.values())}, "
+        f"phrases>={args.min_phrase_boxes}: {sum(v >= args.min_phrase_boxes for v in phrase_counts.values()) if args.include_attr_phrases else 0})"
+    )
     print(f"[GQA-SG] train: {train_stats}")
     print(f"[GQA-SG] val:   {val_stats}")
     print(f"[GQA-SG] YAML:  {yaml_path}")
