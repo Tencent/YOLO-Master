@@ -207,3 +207,150 @@ def test_metrics_open_sanity():
     assert health["known_obj_mean"] == pytest.approx(0.8)
     assert health["unknown_obj_mean"] == pytest.approx(0.5)
     assert health["bg_obj_mean"] == pytest.approx(0.02)
+
+
+def test_mode_b_open_vocab_clip_prototypes_and_swap():
+    """Verify Mode B (text_dim=512) trains with frozen CLIP prototypes and swaps to COCO/LVIS zero-shot."""
+    model = LoopDetectionModel("ultralytics/cfg/models/loop/yolo_master_loop_ov_s.yaml", nc=365, verbose=False)
+    head = model.model[-1]
+    assert head.mode == "text"
+    assert head.text_dim == 512
+    assert head.text_proj is not None
+
+    # Load 365-class Objects365 text prototypes and verify train + backward pass
+    o365_proto = torch.randn(365, 512)
+    head.set_text_prototypes(o365_proto)
+    x = torch.randn(1, 3, 256, 256)
+    model.train()
+    preds = model(x)
+    assert preds["steps"][-1]["sim"].shape == (1, 1344, 365)
+
+    criterion = model.init_criterion()
+    criterion.set_epoch_progress(5, 10)  # Past warmup
+    batch = {
+        "batch_idx": torch.tensor([0.0]),
+        "cls": torch.tensor([[42.0]]),
+        "bboxes": torch.tensor([[0.5, 0.5, 0.25, 0.25]]),
+    }
+    loss, items = criterion(preds, batch)
+    assert torch.isfinite(loss)
+    assert items[5].item() == pytest.approx(0.0)  # L_proto disabled in Mode B
+    loss.backward()
+
+    # Zero-shot prototype swap: 365 -> 80 (COCO) and 365 -> 1203 (LVIS)
+    model.eval()
+    with torch.no_grad():
+        head.set_text_prototypes(torch.randn(80, 512))
+        out_coco = model(x)
+        assert out_coco["sim_last"].shape == (1, 1344, 80)
+        assert out_coco["preds"].shape == (1, 84, 1344)
+
+        head.set_text_prototypes(torch.randn(1203, 512))
+        out_lvis = model(x)
+        assert out_lvis["sim_last"].shape == (1, 1344, 1203)
+        assert out_lvis["preds"].shape == (1, 1207, 1344)
+        assert torch.isfinite(out_lvis["U_unk"]).all()
+
+
+def test_v2_closed_loop_feedback_and_reprta_folding():
+    """Verify V2 Closed-Loop Predictive-Coding Feedback + Zero-Cost RepRTA gradient flow & fusion."""
+    model = LoopDetectionModel("ultralytics/cfg/models/loop/yolo_master_loop_ov_m_v2.yaml", nc=80, verbose=False)
+    loop_block = model.get_loop_block()
+    head = model.model[-1]
+    assert loop_block is not None and loop_block.use_feedback and loop_block.fb_convs is not None
+    assert head.use_reprta and head.text_adapter is not None
+
+    head.set_text_prototypes(torch.randn(80, 512))
+    x = torch.randn(1, 3, 256, 256)
+    model.train()
+    preds = model(x)
+    assert len(preds["steps"]) == 2
+    criterion = model.init_criterion()
+    batch = {
+        "batch_idx": torch.tensor([0.0]),
+        "cls": torch.tensor([[7.0]]),
+        "bboxes": torch.tensor([[0.5, 0.5, 0.3, 0.3]]),
+    }
+    loss, _ = criterion(preds, batch)
+    assert torch.isfinite(loss)
+    loss.backward()
+
+    # Verify gradients reach BOTH closed-loop feedback convs AND RepRTA text adapter
+    assert any(c.weight.grad is not None and c.weight.grad.abs().sum() > 0 for c in loop_block.fb_convs)
+    assert head.text_adapter[-1].weight.grad is not None and head.text_adapter[-1].weight.grad.abs().sum() > 0
+
+    # Perturb RepRTA weights and verify fuse_text_adapter() is numerically identical with 0 extra params
+    with torch.no_grad():
+        head.text_adapter[-1].weight.fill_(0.02)
+    model.eval()
+    with torch.no_grad():
+        out_before = model(x)["preds"].clone()
+        head.fuse_text_adapter()
+        assert head.text_adapter is None
+        out_after = model(x)["preds"]
+    assert (out_before - out_after).abs().max().item() < 1e-5
+
+
+def test_mobileclip2_fastvit_v2_backbone_and_feedback():
+    """Verify MobileCLIP2-S0 (fastvit_mci0) Prelude backbone + V2 Closed-Loop Feedback."""
+    pytest.importorskip("timm")
+    model = LoopDetectionModel("ultralytics/cfg/models/loop/yolo_master_loop_fastvit_v2.yaml", nc=80, verbose=False)
+    head = model.model[-1]
+    head.set_text_prototypes(torch.randn(80, 512))
+    x = torch.randn(1, 3, 256, 256)
+    model.train()
+    preds = model(x)
+    assert len(preds["steps"]) == 2
+    criterion = model.init_criterion()
+    batch = {
+        "batch_idx": torch.tensor([0.0]),
+        "cls": torch.tensor([[3.0]]),
+        "bboxes": torch.tensor([[0.5, 0.5, 0.25, 0.25]]),
+    }
+    loss, _ = criterion(preds, batch)
+    assert torch.isfinite(loss)
+    loss.backward()
+    assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in model.model[0].parameters())
+    assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in model.model[1].fb_convs.parameters())
+
+    model.eval()
+    with torch.no_grad():
+        out = model(x)
+        assert out["preds"].shape == (1, 84, 1344)
+        assert torch.isfinite(out["U_unk"]).all()
+
+
+def test_dynamic_batch_vocabulary_and_stal():
+    """Verify Dynamic Batch Vocabulary (nc=5000 -> M=64) + STAL small-target boost + RepRTA backward."""
+    model = LoopDetectionModel("ultralytics/cfg/models/loop/yolo_master_loop_ov_m_v2.yaml", nc=5000, verbose=False)
+    head = model.model[-1]
+    head.set_text_prototypes(torch.randn(5000, 512))
+    criterion = model.init_criterion()
+    criterion.stal_small_boost = 1.0
+
+    # Batch with 1 tiny GT box (<32x32 px) and 1 medium GT box using high class IDs
+    active_ids = torch.tensor(sorted({42, 4999} | set(range(100, 162))), dtype=torch.long)
+    head.set_active_classes(active_ids)
+
+    x = torch.randn(1, 3, 256, 256)
+    model.train()
+    preds = model(x)
+    assert preds["steps"][-1]["sim"].shape[-1] == len(active_ids)
+
+    batch = {
+        "batch_idx": torch.tensor([0.0, 0.0]),
+        "cls": torch.tensor([[42.0], [4999.0]]),
+        "bboxes": torch.tensor([[0.25, 0.25, 0.06, 0.06], [0.7, 0.7, 0.3, 0.3]]),
+        "active_class_ids": active_ids,
+    }
+    loss, _ = criterion(preds, batch)
+    assert torch.isfinite(loss)
+    loss.backward()
+    assert head.text_adapter[-1].weight.grad is not None and head.text_adapter[-1].weight.grad.abs().sum() > 0
+
+    # Clear active classes and verify full-vocab eval works cleanly
+    head.set_active_classes(None)
+    model.eval()
+    with torch.no_grad():
+        out = model(x)
+        assert out["sim_last"].shape[-1] == 5000

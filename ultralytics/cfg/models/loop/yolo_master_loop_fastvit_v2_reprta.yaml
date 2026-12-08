@@ -1,0 +1,14 @@
+# YOLO-Master-Loop-FastViT-V2-RepRTA (MobileCLIP2-S0 VL Backbone + V2 Closed-Loop Feedback + Zero-Overhead RepRTA)
+# Designed for large open-vocabulary Region-Text Grounding (10K+ phrases, e.g. O365v1 + GoldG) with Dynamic Batch Vocabulary.
+# At deployment: MobileOne Conv+BN fusion + Step-Private BN fusion + RepRTA prototype folding (0 extra inference FLOPs).
+
+nc: 365
+scales:
+  s: [1.0, 1.0, 1024]
+
+backbone:
+  - [-1, 1, MobileCLIP2Backbone, ["fastvit_mci0", 256, "mobileclip2_s0"]] # 0: [P3/8, P4/16, P5/32]
+
+head:
+  - [-1, 1, SharedLoopBlock, [256, 2, 2, 4, True]] # 1: C=256, K=2, max_steps=2, V2 Closed-Loop Feedback
+  - [-1, 1, OpenCodaHead, [nc, 256, 16, "text", 512, True]] # 2: MobileCLIP2-B + Zero-Overhead RepRTA (foldable at deploy)

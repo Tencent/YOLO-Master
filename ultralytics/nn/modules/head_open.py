@@ -29,6 +29,7 @@ from .conv import Conv, DWConv
 
 TAU_MIN = 1.0
 TAU_MAX = 12.0
+TAU_MAX_TEXT = 30.0
 
 
 def compute_free_energy(sim_logits: torch.Tensor, tau: torch.Tensor | float) -> torch.Tensor:
@@ -41,7 +42,7 @@ def compute_free_energy(sim_logits: torch.Tensor, tau: torch.Tensor | float) -> 
     Returns:
         (torch.Tensor): Free energy tensor of shape ``[B, N]`` in FP32.
     """
-    tau_f = torch.as_tensor(tau, device=sim_logits.device, dtype=torch.float32).clamp(TAU_MIN, TAU_MAX)
+    tau_f = torch.as_tensor(tau, device=sim_logits.device, dtype=torch.float32).clamp(TAU_MIN, TAU_MAX_TEXT)
     return -torch.logsumexp(sim_logits.float(), dim=-1) / tau_f
 
 
@@ -160,6 +161,8 @@ class OpenCodaHead(nn.Module):
         embed_dim: int = 128,
         reg_max: int = 16,
         mode: str = "visual",
+        text_dim: int = 0,
+        use_reprta: bool = False,
         ch: tuple[int, ...] | list[int] = (192, 192, 192),
     ) -> None:
         """Initialize OpenCodaHead with structurally decoupled Box, Obj, and Sem branches."""
@@ -167,8 +170,17 @@ class OpenCodaHead(nn.Module):
         if mode not in {"visual", "text"}:
             raise ValueError(f"OpenCodaHead mode must be 'visual' or 'text', got {mode!r}")
 
+        if isinstance(text_dim, (list, tuple)):
+            ch = text_dim
+            text_dim = 0
+            use_reprta = False
+        elif isinstance(use_reprta, (list, tuple)):
+            ch = use_reprta
+            use_reprta = False
         self.nc = int(nc)
         self.embed_dim = int(embed_dim)
+        self.text_dim = int(text_dim) if int(text_dim) > 0 else self.embed_dim
+        self.use_reprta = bool(use_reprta)
         self.reg_max = int(reg_max)
         self.mode = mode
         self.nl = len(ch)
@@ -210,9 +222,26 @@ class OpenCodaHead(nn.Module):
             )
             for x in ch
         )
+        # Optional lightweight visual-to-text projection (e.g., 128 -> 512 for CLIP/SigLIP Mode B, +65K params)
+        self.text_proj = (
+            nn.Linear(self.embed_dim, self.text_dim, bias=False) if self.text_dim != self.embed_dim else None
+        )
+        # Optional zero-inference-cost RepRTA residual text adapter (folded into prototypes at deployment)
+        if self.mode == "text" and self.use_reprta:
+            self.text_adapter: nn.Module | None = nn.Sequential(
+                nn.Linear(self.text_dim, self.text_dim, bias=False),
+                nn.LayerNorm(self.text_dim),
+                nn.SiLU(),
+                nn.Linear(self.text_dim, self.text_dim, bias=False),
+            )
+            nn.init.zeros_(self.text_adapter[-1].weight)
+            self.text_adapter_scale = nn.Parameter(torch.tensor(0.1))
+        else:
+            self.text_adapter = None
+            self.text_adapter_scale = None
 
-        # 4. Dual-mode prototype bank + clamped temperature tau in [1.0, 30.0].
-        init_proto = F.normalize(torch.randn(self.nc, self.embed_dim), dim=-1)
+        # 4. Dual-mode prototype bank + clamped temperature tau in [1.0, 12.0].
+        init_proto = F.normalize(torch.randn(self.nc, self.text_dim), dim=-1)
         if self.mode == "visual":
             self.prototypes = nn.Parameter(init_proto)
         else:
@@ -225,23 +254,49 @@ class OpenCodaHead(nn.Module):
 
     @property
     def tau(self) -> torch.Tensor:
-        """Return temperature ``tau`` strictly clamped to ``[1.0, 30.0]``."""
-        return self.logit_scale.exp().clamp(TAU_MIN, TAU_MAX)
+        """Return temperature ``tau`` strictly clamped to ``[1.0, 12.0]`` (Mode A) or ``[1.0, 30.0]`` (Mode B)."""
+        t_max = TAU_MAX_TEXT if self.mode == "text" else TAU_MAX
+        return self.logit_scale.exp().clamp(TAU_MIN, t_max)
+
+    def set_active_classes(self, active_ids: torch.Tensor | None) -> None:
+        """Restrict training forward pass to a dynamic subset of class indices ``[M]``."""
+        self._active_class_ids = active_ids
 
     def get_normalized_prototypes(self) -> torch.Tensor:
-        """Return L2-normalized known-class prototypes ``[Nc, D]``."""
-        return F.normalize(self.prototypes.float(), dim=-1).to(dtype=self.prototypes.dtype)
+        """Return L2-normalized known-class prototypes ``[M, D]`` (with optional RepRTA residual adaptation)."""
+        protos = self.prototypes
+        active_ids = getattr(self, "_active_class_ids", None)
+        if active_ids is not None:
+            protos = protos[active_ids.to(device=protos.device, dtype=torch.long)]
+        w = F.normalize(protos.float(), dim=-1)
+        if self.text_adapter is not None and self.text_adapter_scale is not None:
+            delta = self.text_adapter(w)
+            w = F.normalize(w + self.text_adapter_scale.float() * delta, dim=-1)
+        return w.to(dtype=self.prototypes.dtype)
+
+    @torch.no_grad()
+    def fuse_text_adapter(self) -> None:
+        """Fold RepRTA text adapter into ``self.prototypes`` for zero-overhead inference deployment."""
+        if self.text_adapter is None:
+            return
+        fused = self.get_normalized_prototypes().detach()
+        if isinstance(self.prototypes, nn.Parameter):
+            self.prototypes = nn.Parameter(fused, requires_grad=False)
+        else:
+            self.register_buffer("prototypes", fused)
+        self.text_adapter = None
+        self.text_adapter_scale = None
 
     @torch.no_grad()
     def set_text_prototypes(self, text_embeddings: torch.Tensor) -> None:
         """Load offline CLIP/SigLIP text prototypes (Mode B zero-shot class swapping).
 
         Args:
-            text_embeddings (torch.Tensor): Text embeddings of shape ``[Nc, D]``.
+            text_embeddings (torch.Tensor): Text embeddings of shape ``[Nc, text_dim]``.
         """
-        if text_embeddings.ndim != 2 or text_embeddings.shape[1] != self.embed_dim:
+        if text_embeddings.ndim != 2 or text_embeddings.shape[1] != self.text_dim:
             raise ValueError(
-                f"Expected text_embeddings of shape [Nc, {self.embed_dim}], got {tuple(text_embeddings.shape)}"
+                f"Expected text_embeddings of shape [Nc, {self.text_dim}], got {tuple(text_embeddings.shape)}"
             )
         normed = F.normalize(text_embeddings.detach().float(), dim=-1).to(
             device=self.prototypes.device, dtype=self.prototypes.dtype
@@ -289,7 +344,10 @@ class OpenCodaHead(nn.Module):
         emb = torch.cat(embs, dim=1)  # [B, N, D]
         geo_feat = torch.cat(geo_feats, dim=1)  # [B, N, C_obj]
         obj_logits = torch.cat(obj_logits_list, dim=1)  # [B, N]
-        cos_logits = torch.matmul(emb.float(), w_norm.float().t()) * tau.float()
+        emb_match = (
+            F.normalize(self.text_proj(emb).float(), dim=-1) if self.text_proj is not None else emb.float()
+        )
+        cos_logits = torch.matmul(emb_match, w_norm.float().t()) * tau.float()
         sim = (cos_logits + self.cls_bias.float()).to(dtype=emb.dtype)
         cos_logits = cos_logits.to(dtype=emb.dtype)
         obj = torch.sigmoid(obj_logits.float()).to(dtype=emb.dtype)
@@ -330,17 +388,23 @@ class OpenCodaHead(nn.Module):
         if isinstance(loop_out, dict) and "steps" in loop_out:
             step_pyramids: list[list[torch.Tensor]] = loop_out["steps"]
             f0 = loop_out.get("f0")
+            precomputed_sem_obj: list[dict[str, torch.Tensor] | None] | None = loop_out.get("precomputed_sem_obj")
         else:
             step_pyramids = [loop_out]
             f0 = loop_out
+            precomputed_sem_obj = None
 
         k_steps = len(step_pyramids)
         last_feats = step_pyramids[-1]
 
         if self.training:
             steps_pred = []
-            for feats in step_pyramids:
-                sem_obj = self.forward_sem_obj(feats)
+            for t_idx, feats in enumerate(step_pyramids):
+                sem_obj = (
+                    precomputed_sem_obj[t_idx]
+                    if (precomputed_sem_obj is not None and t_idx < len(precomputed_sem_obj) and precomputed_sem_obj[t_idx] is not None)
+                    else self.forward_sem_obj(feats)
+                )
                 box = self.forward_box(feats)
                 steps_pred.append(
                     {
@@ -364,8 +428,17 @@ class OpenCodaHead(nn.Module):
             }
 
         # Evaluation mode: Sem/Obj on t=1 and t=K; Box ONLY on final exit step t=K.
-        first_sem_obj = self.forward_sem_obj(step_pyramids[0])
-        last_sem_obj = first_sem_obj if k_steps == 1 else self.forward_sem_obj(last_feats)
+        first_sem_obj = (
+            precomputed_sem_obj[0]
+            if (precomputed_sem_obj is not None and len(precomputed_sem_obj) > 0 and precomputed_sem_obj[0] is not None)
+            else self.forward_sem_obj(step_pyramids[0])
+        )
+        if k_steps == 1:
+            last_sem_obj = first_sem_obj
+        elif precomputed_sem_obj is not None and len(precomputed_sem_obj) >= k_steps and precomputed_sem_obj[-1] is not None:
+            last_sem_obj = precomputed_sem_obj[-1]
+        else:
+            last_sem_obj = self.forward_sem_obj(last_feats)
         last_box = self.forward_box(last_feats)
         dbox = self.decode_boxes(last_box["box_dist"], last_feats)  # [B, 4, N]
 

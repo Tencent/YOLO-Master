@@ -32,6 +32,7 @@ from ultralytics.nn.modules import (
     OBB26,
     OpenCodaHead,
     PSA,
+    MobileCLIP2Backbone,
     SharedLoopBlock,
     UnsharedLoopBlock,
     SPP,
@@ -739,6 +740,72 @@ class LoopDetectionModel(DetectionModel):
         from ultralytics.utils.loss_open_loop import OpenLoopLoss
 
         return OpenLoopLoss(self, obj_neg_mode=self._obj_neg_mode)
+
+    @staticmethod
+    def _build_feedback_maps(
+        sem_obj: dict[str, torch.Tensor],
+        feats: list[torch.Tensor],
+        tau: torch.Tensor,
+    ) -> list[torch.Tensor]:
+        """Reshape stop-gradient ``[O^(t-1), E^(t-1)]`` into per-scale ``[B, 2, H_l, W_l]`` maps."""
+        from ultralytics.nn.modules.head_open import compute_free_energy
+
+        o_prev = sem_obj["obj"].detach().float()  # [B, N]
+        e_prev = compute_free_energy(sem_obj["cos_logits"].detach(), tau.detach())  # [B, N]
+        # Standardize free energy per image so feedback scale stays invariant across vocabulary sizes Nc
+        e_norm = (e_prev - e_prev.mean(dim=-1, keepdim=True)) / e_prev.std(dim=-1, keepdim=True).clamp_min(1e-4)
+        bs = o_prev.shape[0]
+        fb_maps: list[torch.Tensor] = []
+        offset = 0
+        for f in feats:
+            h_l, w_l = f.shape[-2], f.shape[-1]
+            n_l = h_l * w_l
+            o_l = o_prev[:, offset : offset + n_l].view(bs, 1, h_l, w_l)
+            e_l = e_norm[:, offset : offset + n_l].view(bs, 1, h_l, w_l)
+            fb_maps.append(torch.cat([o_l, e_l], dim=1))
+            offset += n_l
+        return fb_maps
+
+    def _predict_once(self, x, profile=False, visualize=False, embed=None):
+        """Run forward pass, using closed-loop predictive-coding feedback when enabled on V2."""
+        loop_block = self.get_loop_block()
+        head = self.model[-1]
+        if (
+            profile
+            or visualize
+            or embed is not None
+            or loop_block is None
+            or not getattr(loop_block, "use_feedback", False)
+            or not isinstance(head, OpenCodaHead)
+        ):
+            return super()._predict_once(x, profile=profile, visualize=visualize, embed=embed)
+
+        y: list = []
+        for m in self.model:
+            if m is loop_block:
+                raw_feats = [x if j == -1 else y[j] for j in m.f] if isinstance(m.f, list) else x
+                f0 = loop_block.prepare_anchors(raw_feats)
+                h_curr = f0
+                step_pyramids: list[list[torch.Tensor]] = []
+                precomputed_sem_obj: list[dict[str, torch.Tensor] | None] = []
+                fb_maps: list[torch.Tensor] | None = None
+                k_steps = int(loop_block.num_steps)
+                for step in range(k_steps):
+                    h_curr = loop_block.forward_step(h_curr, f0, step=step, feedback=fb_maps)
+                    step_pyramids.append(h_curr)
+                    if step < k_steps - 1:
+                        sem_obj_t = head.forward_sem_obj(h_curr)
+                        precomputed_sem_obj.append(sem_obj_t)
+                        fb_maps = self._build_feedback_maps(sem_obj_t, h_curr, head.tau)
+                    else:
+                        precomputed_sem_obj.append(None)
+                x = {"steps": step_pyramids, "f0": f0, "precomputed_sem_obj": precomputed_sem_obj}
+            else:
+                if m.f != -1:
+                    x = y[m.f] if isinstance(m.f, int) else [x if j == -1 else y[j] for j in m.f]
+                x = m(x)
+            y.append(x if m.i in self.save else None)
+        return x
 
 
 class OBBModel(DetectionModel):
@@ -2570,6 +2637,8 @@ def parse_model(d, ch, verbose=True):
                     m.legacy = legacy
         elif m is SemanticSegment:
             args.append([ch[x] for x in f])  # nc, ch tuple
+        elif m is MobileCLIP2Backbone:
+            c2 = [int(args[1])] * 3
         elif m in (SharedLoopBlock, UnsharedLoopBlock):
             in_ch = [ch[x] for x in f] if isinstance(f, list) else ch[f]
             c2 = [int(args[0])] * len(in_ch)

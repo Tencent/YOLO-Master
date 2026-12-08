@@ -42,7 +42,9 @@ class StepPrivateBN(nn.Module):
         )
 
     def get_bn(self, step: int) -> nn.BatchNorm2d:
-        """Return the BatchNorm2d module corresponding to ``step`` (0-indexed)."""
+        """Return the BatchNorm2d module corresponding to ``step`` (or shared slot 0 if ablated)."""
+        if getattr(self, "force_shared_bn", False):
+            return self.bns[0]
         idx = min(max(int(step), 0), self.max_steps - 1)
         return self.bns[idx]
 
@@ -260,13 +262,18 @@ class SharedLoopBlock(nn.Module):
         num_steps: int = 2,
         max_steps: int = 3,
         num_heads: int = 4,
+        use_feedback: bool = False,
         ch: list[int] | tuple[int, ...] | None = None,
     ) -> None:
         """Initialize SharedLoopBlock with asymmetric scale operators and Step-Private BN."""
         super().__init__()
+        if isinstance(use_feedback, (list, tuple)):
+            ch = use_feedback
+            use_feedback = False
         self.channels = int(channels)
         self.num_steps = int(num_steps)
         self.max_steps = max(int(max_steps), self.num_steps)
+        self.use_feedback = bool(use_feedback)
 
         # Optional 1x1 alignment if Prelude outputs differ from unified channel width C.
         if ch is not None and any(int(ci) != self.channels for ci in ch):
@@ -305,6 +312,18 @@ class SharedLoopBlock(nn.Module):
         self.step_film = StepFiLM(self.channels, num_scales=3, embed_dim=64)
         self.gates = nn.ModuleList(_DenseSoftGate(self.channels, max_steps=self.max_steps) for _ in range(3))
 
+        # 5. Optional V2 Closed-Loop Predictive-Coding Feedback: injects [sg(O^(t-1)), sg(E^(t-1))]
+        #    via zero-initialized 1x1 Conv (<0.01G FLOPs) for smooth warm-start from V1 checkpoints.
+        if self.use_feedback:
+            self.fb_convs: nn.ModuleList | None = nn.ModuleList(
+                nn.Conv2d(2, self.channels, 1, bias=True) for _ in range(3)
+            )
+            for conv in self.fb_convs:
+                nn.init.zeros_(conv.weight)
+                nn.init.zeros_(conv.bias)
+        else:
+            self.fb_convs = None
+
     def prepare_anchors(self, feats: list[torch.Tensor]) -> list[torch.Tensor]:
         """Project Prelude features to unified hidden width ``C`` if needed."""
         if self.in_proj is None:
@@ -316,6 +335,7 @@ class SharedLoopBlock(nn.Module):
         h_prev: list[torch.Tensor],
         f0: list[torch.Tensor],
         step: int,
+        feedback: list[torch.Tensor] | None = None,
     ) -> list[torch.Tensor]:
         """Execute a single recurrent refinement step ``step`` (0-indexed).
 
@@ -323,17 +343,28 @@ class SharedLoopBlock(nn.Module):
             h_prev (list[torch.Tensor]): Previous hidden pyramid ``[P3, P4, P5]``.
             f0 (list[torch.Tensor]): Read-only Prelude anchor pyramid ``[P3_0, P4_0, P5_0]``.
             step (int): 0-indexed loop iteration.
+            feedback (list[torch.Tensor] | None): Optional V2 closed-loop predictive-coding maps
+                ``[B, 2, H_l, W_l]`` carrying ``[sg(O^(t-1)), sg(E^(t-1))]`` for each scale.
 
         Returns:
             (list[torch.Tensor]): Updated hidden pyramid ``[P3_t, P4_t, P5_t]``.
         """
         h3, h4, h5 = h_prev
-        f3, f4, f5 = f0
+        if getattr(self, "disable_input_injection", False) and step > 0:
+            f3 = torch.zeros_like(h3)
+            f4 = torch.zeros_like(h4)
+            f5 = torch.zeros_like(h5)
+        else:
+            f3, f4, f5 = f0
 
-        # 1. Prelude anchor injection
+        # 1. Prelude anchor injection (+ optional V2 predictive-coding uncertainty feedback)
         x3 = h3 + self.w0_p3 * f3
         x4 = self.inj_p4(torch.cat([h4, f4], dim=1), step=step)
         x5 = self.inj_p5(torch.cat([h5, f5], dim=1), step=step)
+        if self.fb_convs is not None and feedback is not None:
+            x3 = x3 + self.fb_convs[0](feedback[0].to(dtype=x3.dtype))
+            x4 = x4 + self.fb_convs[1](feedback[1].to(dtype=x4.dtype))
+            x5 = x5 + self.fb_convs[2](feedback[2].to(dtype=x5.dtype))
 
         # 2. Asymmetric scale processing + top-down / bottom-up context bridge
         d5 = self.op_p5(x5, step=step)
@@ -439,3 +470,79 @@ class UnsharedLoopBlock(nn.Module):
             h = self.step_blocks[step].forward_step(h, f0, step=0)
             step_outputs.append(h)
         return {"f0": f0, "steps": step_outputs}
+
+
+class MobileCLIP2Backbone(nn.Module):
+    """Pretrained MobileCLIP2 FastViT (e.g. ``fastvit_mci0``) vision-language Prelude backbone.
+
+    Loads Apple's DataCompDR vision-language pretrained ``MobileCLIP2-S0`` weights losslessly
+    into a ``timm`` multi-scale ``features_only`` pyramid returning ``[P3/8, P4/16, P5/32]``
+    projected to a unified hidden channel width ``out_channels`` for ``SharedLoopBlock``.
+
+    Args:
+        model_name (str): ``timm`` FastViT model name (default ``"fastvit_mci0"``).
+        out_channels (int): Unified output channel width ``C`` for ``[P3, P4, P5]``.
+        ckpt_path (str): Optional path to Apple ``mobileclip2_s0.pt`` checkpoint.
+    """
+
+    PRESET_CKPTS: dict[str, str] = {
+        "mobileclip2_s0": "/comp_robot/home/xu.lin/ckpts/MobileCLIP2-S0/mobileclip2_s0.pt",
+        "mobileclip2_s2": "/comp_robot/home/xu.lin/ckpts/MobileCLIP2-S2/mobileclip2_s2.pt",
+        "mobileclip2_s4": "/comp_robot/home/xu.lin/ckpts/MobileCLIP2-S4/mobileclip2_s4.pt",
+    }
+
+    def __init__(
+        self,
+        model_name: str = "fastvit_mci0",
+        out_channels: int = 256,
+        ckpt_path: str = "",
+    ) -> None:
+        """Initialize MobileCLIP2Backbone with optional lossless pretrained weight loading."""
+        super().__init__()
+        import os
+        from pathlib import Path
+
+        import timm
+
+        self.model_name = str(model_name)
+        self.out_channels = int(out_channels)
+        self.backbone = timm.create_model(self.model_name, pretrained=False, features_only=True, out_indices=(1, 2, 3))
+
+        resolved_ckpt = os.environ.get("MOBILECLIP2_CKPT") or self.PRESET_CKPTS.get(str(ckpt_path), str(ckpt_path))
+        self.loaded_tensors = 0
+        if resolved_ckpt and Path(resolved_ckpt).exists():
+            from timm.models.fastvit import checkpoint_filter_fn
+
+            ckpt = torch.load(resolved_ckpt, map_location="cpu", weights_only=False)
+            sd = ckpt.get("state_dict", ckpt) if isinstance(ckpt, dict) else ckpt
+            vis_sd = {k.replace("image_encoder.model.", ""): v for k, v in sd.items() if k.startswith("image_encoder.model.")}
+            if vis_sd:
+                base = timm.create_model(self.model_name, pretrained=False)
+                filt = checkpoint_filter_fn(vis_sd, base)
+                base.load_state_dict(filt, strict=False)
+                b_sd = base.state_dict()
+                f_sd = self.backbone.state_dict()
+                remapped = {}
+                for k, v in b_sd.items():
+                    fk = k.replace("stem.", "stem_").replace("stages.", "stages_")
+                    if fk in f_sd and f_sd[fk].shape == v.shape:
+                        remapped[fk] = v
+                    elif k in f_sd and f_sd[k].shape == v.shape:
+                        remapped[k] = v
+                self.backbone.load_state_dict(remapped, strict=False)
+                self.loaded_tensors = len(remapped)
+
+        in_chs = list(self.backbone.feature_info.channels())
+        self.projs = nn.ModuleList(
+            nn.Sequential(
+                nn.Conv2d(int(ci), self.out_channels, 1, bias=False),
+                nn.BatchNorm2d(self.out_channels, eps=1e-3, momentum=0.03),
+                nn.SiLU(),
+            )
+            for ci in in_chs
+        )
+
+    def forward(self, x: torch.Tensor) -> list[torch.Tensor]:
+        """Extract ``[P3/8, P4/16, P5/32]`` features projected to ``out_channels``."""
+        feats = self.backbone(x)
+        return [proj(f) for proj, f in zip(self.projs, feats)]

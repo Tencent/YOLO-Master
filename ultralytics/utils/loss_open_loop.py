@@ -62,20 +62,20 @@ class OpenLoopLoss(nn.Module):
         model: nn.Module,
         obj_neg_mode: str = "loop_geo",
         lambda_mono: float = 1.0,
-        lambda_open: float = 0.6,
+        lambda_open: float = 0.25,
         lambda_proto: float = 0.1,
         warmup_ratio: float = 0.20,
         theta_obj: float = 0.65,
         m_in: float = -0.75,
         m_out: float = -0.40,
-        eta: float = 3.0,
+        eta: float = 1.5,
         eta_contract: float = 0.3,
         delta_e_contract: float = 0.05,
         m_proto: float = 0.1,
         delta_cls: float = 0.01,
         delta_box: float = 0.01,
         neg_gamma: float = 2.0,
-        alpha_bg: float = 2.0,
+        alpha_bg: float = 3.5,
         dfl_bg_reg: float = 0.01,
         max_pseudo_unk_per_img: int = 10,
         tal_topk: int = 10,
@@ -115,11 +115,13 @@ class OpenLoopLoss(nn.Module):
         self.alpha_bg = float(alpha_bg)
         self.dfl_bg_reg = float(dfl_bg_reg)
         self.max_pseudo_unk_per_img = int(max_pseudo_unk_per_img)
+        self.stal_small_boost: float = 0.0
 
         self.epoch_progress: float = 0.0  # Updated by trainer callback via set_epoch_progress
         self.ema_momentum: float = 0.99
-        self.register_buffer("ema_mu", torch.empty(0, device=device))
-        self.register_buffer("ema_var", torch.empty(0, device=device))
+        c_geo = int(m.cv_obj_out[0].in_channels) if hasattr(m, "cv_obj_out") else 96
+        self.register_buffer("ema_mu", torch.zeros(c_geo, device=device))
+        self.register_buffer("ema_var", torch.ones(c_geo, device=device))
         self.ema_initialized: bool = False
 
         self.assigner = TaskAlignedAssigner(
@@ -349,6 +351,18 @@ class OpenLoopLoss(nn.Module):
         gt_labels, gt_bboxes = targets.split((1, 4), 2)  # [B, M, 1], [B, M, 4]
         mask_gt = gt_bboxes.sum(2, keepdim=True).gt_(0.0)
 
+        # Dynamic Batch Vocabulary remapping (when OpenCodaHead.set_active_classes() is active)
+        active_ids = batch.get("active_class_ids", None)
+        if active_ids is not None:
+            active_ids = active_ids.to(device=device, dtype=torch.long)
+            self.assigner.num_classes = int(active_ids.numel())
+            if gt_labels.numel() > 0:
+                local_cls = torch.searchsorted(active_ids, gt_labels.long().clamp_min(0))
+                local_cls = local_cls.clamp(0, max(int(active_ids.numel()) - 1, 0)).to(gt_labels.dtype)
+                gt_labels = torch.where(mask_gt.bool(), local_cls, torch.zeros_like(gt_labels))
+        else:
+            self.assigner.num_classes = self.nc
+
         # Increasing Deep Supervision weights: w1=0.20, w2=0.80 for K=2 (prevents step-1 shortcut collapse)
         if k_steps == 2:
             step_weights = [0.20, 0.80]
@@ -414,6 +428,15 @@ class OpenLoopLoss(nn.Module):
                     gt_bboxes,
                     mask_gt,
                 )
+
+            # Optional STAL small-target progressive boost (upweights < 32x32 px GT anchors in cls & box loss)
+            if self.stal_small_boost > 0.0 and fg_mask_t.any():
+                wh_t = (target_bboxes_t[..., 2:4] - target_bboxes_t[..., 0:2]).clamp_min(0.0)
+                area_t = wh_t[..., 0] * wh_t[..., 1]  # [B, N] in pixel^2
+                small_w = 1.0 + self.stal_small_boost * ((1024.0 - area_t) / 1024.0).clamp(0.0, 1.0)
+                target_scores_t = target_scores_t * torch.where(
+                    fg_mask_t, small_w, torch.ones_like(small_w)
+                ).unsqueeze(-1)
 
             target_scores_sum = max(target_scores_t.sum(), 1.0)
             cls_loss_t = self.bce(sim_t.float(), target_scores_t.float()).sum() / target_scores_sum
@@ -488,7 +511,7 @@ class OpenLoopLoss(nn.Module):
         pseudo_unk_count = 0
 
         if self.lambda_open > 0.0 and self.epoch_progress >= self.warmup_ratio:
-            if fg_mask_last.any():
+            if mode == "visual" and fg_mask_last.any():
                 l_in = F.relu(e_last[fg_mask_last] - self.m_in).pow(2).mean()
             else:
                 l_in = e_last.sum() * 0.0
@@ -509,7 +532,11 @@ class OpenLoopLoss(nn.Module):
 
             pseudo_unk_count = int(unk_mask.sum().item())
             if pseudo_unk_count > 0:
-                l_out = F.relu(self.m_out - e_last[unk_mask]).pow(2).mean()
+                l_out = (
+                    F.relu(self.m_out - e_last[unk_mask]).pow(2).mean()
+                    if mode == "visual"
+                    else e_last.sum() * 0.0
+                )
                 l_anti_assim = (
                     self.eta * F.relu(e_first[unk_mask] - e_last[unk_mask]).mean() if k_steps >= 2 else e_last.sum() * 0.0
                 )

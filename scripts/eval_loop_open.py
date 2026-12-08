@@ -155,6 +155,9 @@ def evaluate_checkpoint(
     unk_score_thresh: float = 0.25,
     max_batches: int | None = None,
     device_str: str = "cuda:0",
+    shared_bn: bool = False,
+    disable_f0: bool = False,
+    text_prototypes: str = "",
 ) -> dict[str, float]:
     """Run full Gate 1 + Gate 2 evaluation on ``val2017_open``."""
     device = torch.device(device_str if torch.cuda.is_available() else "cpu")
@@ -174,7 +177,28 @@ def evaluate_checkpoint(
     model = LoopDetectionModel(cfg, nc=nc, verbose=False).to(device)
     model.set_loop_steps(num_steps)
     state = torch.load(ckpt, map_location=device, weights_only=False)
-    model.load_state_dict(state["model"] if isinstance(state, dict) and "model" in state else state, strict=False)
+    if isinstance(state, dict) and "ema" in state and state["ema"] is not None:
+        sd = state["ema"]
+    elif isinstance(state, dict) and "model" in state:
+        sd = state["model"]
+    else:
+        sd = state
+    sd = {k: v for k, v in sd.items() if not k.startswith("criterion.")}
+    cur_sd = model.state_dict()
+    sd = {k: v for k, v in sd.items() if k in cur_sd and cur_sd[k].shape == v.shape}
+    model.load_state_dict(sd, strict=False)
+    if text_prototypes:
+        blob = torch.load(text_prototypes, map_location="cpu", weights_only=False)
+        emb = blob["embeddings"] if isinstance(blob, dict) else blob
+        model.model[-1].set_text_prototypes(emb.to(device))
+    if shared_bn or disable_f0:
+        from ultralytics.nn.modules.loop import SharedLoopBlock, StepPrivateBN
+
+        for mod in model.modules():
+            if shared_bn and isinstance(mod, StepPrivateBN):
+                mod.force_shared_bn = True
+            if disable_f0 and isinstance(mod, SharedLoopBlock):
+                mod.disable_input_injection = True
     model.eval()
 
     iou_thresholds = np.linspace(0.50, 0.95, 10, dtype=np.float32)
@@ -373,6 +397,9 @@ def main() -> None:
     parser.add_argument("--imgsz", type=int, default=640)
     parser.add_argument("--nms-iou", type=float, default=0.60)
     parser.add_argument("--max-batches", type=int, default=None)
+    parser.add_argument("--shared-bn", action="store_true")
+    parser.add_argument("--disable-f0", action="store_true")
+    parser.add_argument("--text-prototypes", type=str, default="")
     parser.add_argument("--out-json", type=Path, default=None)
     args = parser.parse_args()
 
@@ -385,6 +412,9 @@ def main() -> None:
         imgsz=args.imgsz,
         nms_iou=args.nms_iou,
         max_batches=args.max_batches,
+        shared_bn=args.shared_bn,
+        disable_f0=args.disable_f0,
+        text_prototypes=args.text_prototypes,
     )
     print(json.dumps(res, indent=2))
     if args.out_json is not None:
