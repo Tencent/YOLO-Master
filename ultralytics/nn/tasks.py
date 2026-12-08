@@ -771,6 +771,7 @@ class LoopDetectionModel(DetectionModel):
         sem_obj: dict[str, torch.Tensor],
         feats: list[torch.Tensor],
         protos: torch.Tensor,
+        text_proj: nn.Module | None = None,
         top_k: int = 4,
     ) -> list[torch.Tensor]:
         """Compute V3-SemFB predictive-coding alignment residual ``sg(V^(t-1) - W_hat^(t-1))`` per scale.
@@ -778,7 +779,12 @@ class LoopDetectionModel(DetectionModel):
         Uses Top-K softmax probability over ``cos_logits`` to reconstruct the expected text prototype
         ``W_hat^(t-1)`` without O(N*Nc*D) memory blowup, invariant to vocabulary size ``Nc``.
         """
-        v_prev = sem_obj["emb"].detach().float()  # [B, N, D]
+        v_prev = sem_obj["emb"].detach()  # [B, N, embed_dim]
+        if text_proj is not None and v_prev.shape[-1] != protos.shape[-1]:
+            with torch.no_grad():
+                v_prev = torch.nn.functional.normalize(text_proj(v_prev).float(), dim=-1)
+        else:
+            v_prev = v_prev.float()
         cos_logits = sem_obj["cos_logits"].detach().float()  # [B, N, Nc]
         w_norm = protos.detach().float()  # [Nc, D]
         k = min(int(top_k), cos_logits.shape[-1])
@@ -836,7 +842,7 @@ class LoopDetectionModel(DetectionModel):
                         fb_maps = self._build_feedback_maps(sem_obj_t, h_curr, head.tau)
                         if use_sem_fb:
                             sem_fb_maps = self._build_sem_feedback_maps(
-                                sem_obj_t, h_curr, head.get_normalized_prototypes()
+                                sem_obj_t, h_curr, head.get_normalized_prototypes(), text_proj=head.text_proj
                             )
                     else:
                         precomputed_sem_obj.append(None)
