@@ -261,7 +261,13 @@ def main() -> None:
         "--dynamic-vocab",
         type=int,
         default=0,
-        help="Dynamic batch vocabulary size M (e.g. 128) for Region-Text Grounding; 0 disables.",
+        help="Dynamic batch vocabulary size M (e.g. 128 or 160) for Region-Text Grounding; 0 disables.",
+    )
+    parser.add_argument(
+        "--dynamic-vocab-core",
+        type=int,
+        default=0,
+        help="Stratified hard-negative core boundary (e.g. 365 for O365): samples 50%% negatives from [0, core) and 50%% from [core, nc).",
     )
     parser.add_argument(
         "--stal-small-boost",
@@ -439,11 +445,26 @@ def main() -> None:
                 pos_cls = pos_cls[(pos_cls >= 0) & (pos_cls < nc)].unique()
                 n_neg = max(0, int(args.dynamic_vocab) - int(pos_cls.numel()))
                 if n_neg > 0:
-                    neg_cand = torch.randint(0, nc, (n_neg * 2 + 16,), dtype=torch.long)
-                    if pos_cls.numel() > 0:
-                        neg_cand = neg_cand[~torch.isin(neg_cand, pos_cls)]
-                    neg_cls = neg_cand.unique()[:n_neg]
-                    active_ids = torch.cat([pos_cls, neg_cls]).unique().sort().values
+                    core_k = int(args.dynamic_vocab_core)
+                    if 0 < core_k < nc:
+                        # Stratified sampling: 50% hard negatives from core [0, core_k) (e.g. O365) + 50% from [core_k, nc) (GoldG)
+                        n_core = min(n_neg // 2, core_k)
+                        n_tail = n_neg - n_core
+                        core_pool = torch.randperm(core_k, dtype=torch.long)
+                        if pos_cls.numel() > 0:
+                            core_pool = core_pool[~torch.isin(core_pool, pos_cls)]
+                        neg_core = core_pool[:n_core]
+                        tail_cand = torch.randint(core_k, nc, (n_tail * 2 + 16,), dtype=torch.long)
+                        if pos_cls.numel() > 0:
+                            tail_cand = tail_cand[~torch.isin(tail_cand, pos_cls)]
+                        neg_tail = tail_cand.unique()[:n_tail]
+                        active_ids = torch.cat([pos_cls, neg_core, neg_tail]).unique().sort().values
+                    else:
+                        neg_cand = torch.randint(0, nc, (n_neg * 2 + 16,), dtype=torch.long)
+                        if pos_cls.numel() > 0:
+                            neg_cand = neg_cand[~torch.isin(neg_cand, pos_cls)]
+                        neg_cls = neg_cand.unique()[:n_neg]
+                        active_ids = torch.cat([pos_cls, neg_cls]).unique().sort().values
                 else:
                     active_ids = pos_cls.sort().values
                 if active_ids.numel() == 0:
