@@ -275,6 +275,12 @@ def main() -> None:
         default=0.0,
         help="STAL small-target (<32x32 px) progressive weight boost in OpenLoopLoss (e.g. 1.0).",
     )
+    parser.add_argument(
+        "--lambda-distill",
+        type=float,
+        default=0.0,
+        help="Cross-Step Self-Distillation (CS-SD) weight from step K to step 1 on foreground regions (e.g. 0.2).",
+    )
     parser.add_argument("--save-dir", type=Path, default=Path("runs/loop_probe/default"))
     args = parser.parse_args()
 
@@ -351,6 +357,7 @@ def main() -> None:
     model.criterion.lambda_mono = float(args.lambda_mono)
     model.criterion.eta = float(args.eta_anti_assim)
     model.criterion.stal_small_boost = float(args.stal_small_boost)
+    model.criterion.lambda_distill = float(args.lambda_distill)
     if args.freeze_obj:
         model.criterion.alpha_bg = 0.0
 

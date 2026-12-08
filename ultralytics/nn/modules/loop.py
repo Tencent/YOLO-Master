@@ -263,6 +263,7 @@ class SharedLoopBlock(nn.Module):
         max_steps: int = 3,
         num_heads: int = 4,
         use_feedback: bool = False,
+        sem_fb_dim: int = 0,
         ch: list[int] | tuple[int, ...] | None = None,
     ) -> None:
         """Initialize SharedLoopBlock with asymmetric scale operators and Step-Private BN."""
@@ -270,10 +271,15 @@ class SharedLoopBlock(nn.Module):
         if isinstance(use_feedback, (list, tuple)):
             ch = use_feedback
             use_feedback = False
+            sem_fb_dim = 0
+        elif isinstance(sem_fb_dim, (list, tuple)):
+            ch = sem_fb_dim
+            sem_fb_dim = 0
         self.channels = int(channels)
         self.num_steps = int(num_steps)
         self.max_steps = max(int(max_steps), self.num_steps)
         self.use_feedback = bool(use_feedback)
+        self.sem_fb_dim = int(sem_fb_dim)
 
         # Optional 1x1 alignment if Prelude outputs differ from unified channel width C.
         if ch is not None and any(int(ci) != self.channels for ci in ch):
@@ -324,6 +330,23 @@ class SharedLoopBlock(nn.Module):
         else:
             self.fb_convs = None
 
+        # 6. Optional V3-SemFB Semantic Hypothesis-Verification Residual Feedback:
+        #    injects sg(V^(t-1) - W_hat^(t-1)) via zero-init bottleneck 1x1->32->C (<0.05G FLOPs).
+        if self.use_feedback and self.sem_fb_dim > 0:
+            self.fb_sem_convs: nn.ModuleList | None = nn.ModuleList(
+                nn.Sequential(
+                    nn.Conv2d(self.sem_fb_dim, 32, 1, bias=False),
+                    nn.SiLU(inplace=True),
+                    nn.Conv2d(32, self.channels, 1, bias=True),
+                )
+                for _ in range(3)
+            )
+            for block in self.fb_sem_convs:
+                nn.init.zeros_(block[-1].weight)
+                nn.init.zeros_(block[-1].bias)
+        else:
+            self.fb_sem_convs = None
+
     def prepare_anchors(self, feats: list[torch.Tensor]) -> list[torch.Tensor]:
         """Project Prelude features to unified hidden width ``C`` if needed."""
         if self.in_proj is None:
@@ -336,6 +359,7 @@ class SharedLoopBlock(nn.Module):
         f0: list[torch.Tensor],
         step: int,
         feedback: list[torch.Tensor] | None = None,
+        sem_feedback: list[torch.Tensor] | None = None,
     ) -> list[torch.Tensor]:
         """Execute a single recurrent refinement step ``step`` (0-indexed).
 
@@ -365,6 +389,10 @@ class SharedLoopBlock(nn.Module):
             x3 = x3 + self.fb_convs[0](feedback[0].to(dtype=x3.dtype))
             x4 = x4 + self.fb_convs[1](feedback[1].to(dtype=x4.dtype))
             x5 = x5 + self.fb_convs[2](feedback[2].to(dtype=x5.dtype))
+        if self.fb_sem_convs is not None and sem_feedback is not None:
+            x3 = x3 + self.fb_sem_convs[0](sem_feedback[0].to(dtype=x3.dtype))
+            x4 = x4 + self.fb_sem_convs[1](sem_feedback[1].to(dtype=x4.dtype))
+            x5 = x5 + self.fb_sem_convs[2](sem_feedback[2].to(dtype=x5.dtype))
 
         # 2. Asymmetric scale processing + top-down / bottom-up context bridge
         d5 = self.op_p5(x5, step=step)

@@ -116,6 +116,7 @@ class OpenLoopLoss(nn.Module):
         self.dfl_bg_reg = float(dfl_bg_reg)
         self.max_pseudo_unk_per_img = int(max_pseudo_unk_per_img)
         self.stal_small_boost: float = 0.0
+        self.lambda_distill: float = 0.0
 
         self.epoch_progress: float = 0.0  # Updated by trainer callback via set_epoch_progress
         self.ema_momentum: float = 0.99
@@ -505,6 +506,18 @@ class OpenLoopLoss(nn.Module):
             if self.eta_contract > 0.0 and fg_mask_last.any():
                 l_contract = F.relu(e_last[fg_mask_last] - e_first[fg_mask_last].detach() + self.delta_e_contract).mean()
                 loss_mono = loss_mono + self.eta_contract * l_contract
+
+        # 2b. Optional Cross-Step Contrastive Self-Distillation (CS-SD): slow-thinking K teaches fast-thinking 1
+        #     on high-objectness foreground regions (including unlabeled long-tail objects).
+        if k_steps >= 2 and self.lambda_distill > 0.0:
+            obj_w = steps_pred[-1]["obj"].detach().float()
+            fg_distill = obj_w > 0.35
+            if fg_distill.any():
+                v1 = steps_pred[0]["emb"][fg_distill].float()
+                vk = steps_pred[-1]["emb"][fg_distill].detach().float()
+                w_d = obj_w[fg_distill]
+                l_distill = ((1.0 - (v1 * vk).sum(dim=-1).clamp(-1.0, 1.0)) * w_d).sum() / w_d.sum().clamp_min(1.0)
+                loss_mono = loss_mono + self.lambda_distill * l_distill
 
         # 3. Open-Set Anti-Collapse & Step-Wise Anti-Assimilation Loss L_open (post-warmup)
         loss_open = torch.zeros(1, device=device, dtype=torch.float32)

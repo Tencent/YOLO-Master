@@ -766,8 +766,41 @@ class LoopDetectionModel(DetectionModel):
             offset += n_l
         return fb_maps
 
+    @staticmethod
+    def _build_sem_feedback_maps(
+        sem_obj: dict[str, torch.Tensor],
+        feats: list[torch.Tensor],
+        protos: torch.Tensor,
+        top_k: int = 4,
+    ) -> list[torch.Tensor]:
+        """Compute V3-SemFB predictive-coding alignment residual ``sg(V^(t-1) - W_hat^(t-1))`` per scale.
+
+        Uses Top-K softmax probability over ``cos_logits`` to reconstruct the expected text prototype
+        ``W_hat^(t-1)`` without O(N*Nc*D) memory blowup, invariant to vocabulary size ``Nc``.
+        """
+        v_prev = sem_obj["emb"].detach().float()  # [B, N, D]
+        cos_logits = sem_obj["cos_logits"].detach().float()  # [B, N, Nc]
+        w_norm = protos.detach().float()  # [Nc, D]
+        k = min(int(top_k), cos_logits.shape[-1])
+        top_vals, top_idx = torch.topk(cos_logits, k=k, dim=-1)  # [B, N, k]
+        top_probs = torch.softmax(top_vals, dim=-1)  # [B, N, k]
+        # Gather [B, N, k, D] and contract over k -> W_hat [B, N, D]
+        w_sel = w_norm[top_idx]  # [B, N, k, D]
+        w_hat = (top_probs.unsqueeze(-1) * w_sel).sum(dim=-2)  # [B, N, D]
+        resid = (v_prev - w_hat).transpose(1, 2).contiguous()  # [B, D, N]
+
+        bs, d_dim, _ = resid.shape
+        sem_maps: list[torch.Tensor] = []
+        offset = 0
+        for f in feats:
+            h_l, w_l = f.shape[-2], f.shape[-1]
+            n_l = h_l * w_l
+            sem_maps.append(resid[:, :, offset : offset + n_l].view(bs, d_dim, h_l, w_l))
+            offset += n_l
+        return sem_maps
+
     def _predict_once(self, x, profile=False, visualize=False, embed=None):
-        """Run forward pass, using closed-loop predictive-coding feedback when enabled on V2."""
+        """Run forward pass, using closed-loop predictive-coding feedback when enabled on V2/V3."""
         loop_block = self.get_loop_block()
         head = self.model[-1]
         if (
@@ -780,6 +813,7 @@ class LoopDetectionModel(DetectionModel):
         ):
             return super()._predict_once(x, profile=profile, visualize=visualize, embed=embed)
 
+        use_sem_fb = getattr(loop_block, "fb_sem_convs", None) is not None
         y: list = []
         for m in self.model:
             if m is loop_block:
@@ -789,14 +823,21 @@ class LoopDetectionModel(DetectionModel):
                 step_pyramids: list[list[torch.Tensor]] = []
                 precomputed_sem_obj: list[dict[str, torch.Tensor] | None] = []
                 fb_maps: list[torch.Tensor] | None = None
+                sem_fb_maps: list[torch.Tensor] | None = None
                 k_steps = int(loop_block.num_steps)
                 for step in range(k_steps):
-                    h_curr = loop_block.forward_step(h_curr, f0, step=step, feedback=fb_maps)
+                    h_curr = loop_block.forward_step(
+                        h_curr, f0, step=step, feedback=fb_maps, sem_feedback=sem_fb_maps
+                    )
                     step_pyramids.append(h_curr)
                     if step < k_steps - 1:
                         sem_obj_t = head.forward_sem_obj(h_curr)
                         precomputed_sem_obj.append(sem_obj_t)
                         fb_maps = self._build_feedback_maps(sem_obj_t, h_curr, head.tau)
+                        if use_sem_fb:
+                            sem_fb_maps = self._build_sem_feedback_maps(
+                                sem_obj_t, h_curr, head.get_normalized_prototypes()
+                            )
                     else:
                         precomputed_sem_obj.append(None)
                 x = {"steps": step_pyramids, "f0": f0, "precomputed_sem_obj": precomputed_sem_obj}

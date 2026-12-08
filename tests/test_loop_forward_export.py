@@ -354,3 +354,33 @@ def test_dynamic_batch_vocabulary_and_stal():
     with torch.no_grad():
         out = model(x)
         assert out["sim_last"].shape[-1] == 5000
+
+
+def test_v3_semfb_hypothesis_residual_and_cssd():
+    """Verify V3-SemFB Top-4 predictive-coding semantic residual feedback + CS-SD cross-step distillation."""
+    pytest.importorskip("timm")
+    model = LoopDetectionModel("ultralytics/cfg/models/loop/yolo_master_loop_fastvit_v3_semfb.yaml", nc=80, verbose=False)
+    loop_block = model.get_loop_block()
+    head = model.model[-1]
+    assert loop_block is not None and loop_block.fb_sem_convs is not None
+    head.set_text_prototypes(torch.randn(80, 512))
+
+    criterion = model.init_criterion()
+    criterion.lambda_distill = 0.2
+    x = torch.randn(1, 3, 256, 256)
+    model.train()
+    preds = model(x)
+    batch = {
+        "batch_idx": torch.tensor([0.0]),
+        "cls": torch.tensor([[5.0]]),
+        "bboxes": torch.tensor([[0.5, 0.5, 0.25, 0.25]]),
+    }
+    loss, _ = criterion(preds, batch)
+    assert torch.isfinite(loss)
+    loss.backward()
+    assert any(b[-1].weight.grad is not None and b[-1].weight.grad.abs().sum() > 0 for b in loop_block.fb_sem_convs)
+
+    model.eval()
+    with torch.no_grad():
+        out = model(x)
+        assert out["preds"].shape == (1, 84, 1344)

@@ -1,0 +1,14 @@
+# YOLO-Master-Loop-FastViT-V3-SemFB (MobileCLIP2-S0 + V3 Semantic Hypothesis-Verification Feedback + RepRTA)
+# Injects BOTH scalar [sg(O^(t-1)), sg(E_norm^(t-1))] AND Top-4 semantic alignment residual sg(V^(t-1) - W_hat^(t-1))
+# via zero-initialized 1x1 bottleneck (<0.05G FLOPs) for lossless warm-start from V2 checkpoints.
+
+nc: 365
+scales:
+  s: [1.0, 1.0, 1024]
+
+backbone:
+  - [-1, 1, MobileCLIP2Backbone, ["fastvit_mci0", 256, "mobileclip2_s0"]] # 0: [P3/8, P4/16, P5/32]
+
+head:
+  - [-1, 1, SharedLoopBlock, [256, 2, 2, 4, True, 512]] # 1: V3-SemFB (512-dim predictive-coding alignment residual)
+  - [-1, 1, OpenCodaHead, [nc, 256, 16, "text", 512, True]] # 2: MobileCLIP2-B + Zero-Overhead RepRTA
