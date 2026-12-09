@@ -345,6 +345,24 @@ def main() -> None:
         help="Enable DDP-synchronized multi-scale training (stride-32 multiples in [512, 768]).",
     )
     parser.add_argument(
+        "--teacher-cfg",
+        type=str,
+        default="",
+        help="Optional larger family tier YAML (e.g. Ultra/XLarge) for Top-Down Family Distillation.",
+    )
+    parser.add_argument(
+        "--teacher-weights",
+        type=str,
+        default="",
+        help="Optional frozen teacher checkpoint .pt for Top-Down Family Distillation (U -> L/M/S/N).",
+    )
+    parser.add_argument(
+        "--teacher-distill-weight",
+        type=float,
+        default=1.0,
+        help="Weight for Top-Down Family Distillation loss (hyperspherical emb + soft KL + obj).",
+    )
+    parser.add_argument(
         "--distill-temp",
         type=float,
         default=2.0,
@@ -456,6 +474,29 @@ def main() -> None:
     model.criterion.pseudo_pos_enabled = bool(args.pseudo_pos)
     if args.freeze_obj:
         model.criterion.alpha_bg = 0.0
+
+    # Optional frozen Top-Down Family Teacher (e.g. Ultra/XLarge -> M/S/N) on shared 512-d hypersphere
+    family_teacher: LoopDetectionModel | None = None
+    if args.teacher_cfg and args.teacher_weights:
+        t_ckpt = torch.load(args.teacher_weights, map_location="cpu", weights_only=False)
+        t_sd = t_ckpt.get("ema", t_ckpt.get("model", t_ckpt))
+        t_sd = {k: v for k, v in t_sd.items() if not k.startswith("criterion.")}
+        t_proto_key = next((k for k in t_sd if k.endswith(".prototypes")), None)
+        t_nc = int(t_sd[t_proto_key].shape[0]) if t_proto_key is not None else nc
+        family_teacher = LoopDetectionModel(args.teacher_cfg, nc=t_nc, verbose=False)
+        family_teacher.load_state_dict(t_sd, strict=False)
+        if args.text_prototypes:
+            family_teacher.model[-1].set_text_prototypes(model.model[-1].prototypes.detach().cpu())
+        family_teacher.set_loop_steps(args.num_steps)
+        family_teacher.to(device).eval()
+        for p in family_teacher.parameters():
+            p.requires_grad = False
+        if is_main:
+            t_params = sum(p.numel() for p in family_teacher.parameters()) / 1e6
+            print(
+                f"[FamilyKD] Loaded frozen teacher {args.teacher_cfg} ({t_params:.2f}M) from {args.teacher_weights} "
+                f"(weight={args.teacher_distill_weight})."
+            )
 
     # Precompute synonym-safe semantic hard-negative lookup table [Nc, K_hn] from prototypes (cos in [0.45, 0.93])
     hard_neg_table: torch.Tensor | None = None
@@ -653,6 +694,54 @@ def main() -> None:
             with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
                 preds = ddp_model(batch["img"])
                 loss, loss_items = raw_model.criterion(preds, batch)
+                if family_teacher is not None and args.teacher_distill_weight > 0.0:
+                    t_head = family_teacher.model[-1]
+                    s_head = raw_model.model[-1]
+                    t_head.set_active_classes(active_ids.to(device) if active_ids is not None else None)
+                    with torch.no_grad():
+                        t_out = family_teacher(batch["img"])
+                        t_obj = t_out["obj_last"].float()  # [B, N]
+                        t_emb = t_out["emb_last"].float()
+                        if t_head.text_proj is not None and t_emb.shape[-1] != t_head.text_dim:
+                            t_emb = torch.nn.functional.normalize(
+                                t_head.text_proj(t_emb.to(t_head.text_proj.weight.dtype)).float(), dim=-1
+                            )
+                        t_sim = t_out["sim_last"].float()  # [B, N, M]
+                    t_head.set_active_classes(None)
+
+                    s_last = preds["steps"][-1]
+                    s_obj = s_last["obj"].float()
+                    s_emb = s_last["emb"].float()
+                    if s_head.text_proj is not None and s_emb.shape[-1] != s_head.text_dim:
+                        s_emb = torch.nn.functional.normalize(
+                            s_head.text_proj(s_emb.to(s_head.text_proj.weight.dtype)).float(), dim=-1
+                        )
+                    s_sim = s_last["sim"].float()
+
+                    fg_t = t_obj > 0.25
+                    if fg_t.any():
+                        w_t = t_obj[fg_t]
+                        w_sum = w_t.sum().clamp_min(1.0)
+                        l_emb_kd = ((1.0 - (s_emb[fg_t] * t_emb[fg_t]).sum(dim=-1).clamp(-1.0, 1.0)) * w_t).sum() / w_sum
+                        t_kd = 2.0
+                        l_kl_kd = (
+                            (
+                                torch.nn.functional.kl_div(
+                                    torch.nn.functional.log_softmax(s_sim[fg_t] / t_kd, dim=-1),
+                                    torch.nn.functional.softmax(t_sim[fg_t] / t_kd, dim=-1),
+                                    reduction="none",
+                                ).sum(dim=-1)
+                                * w_t
+                            ).sum()
+                            / w_sum
+                            * (t_kd * t_kd)
+                        )
+                    else:
+                        l_emb_kd = s_emb.sum() * 0.0
+                        l_kl_kd = s_sim.sum() * 0.0
+                    l_obj_kd = torch.nn.functional.mse_loss(s_obj, t_obj)
+                    bs_cur = float(batch["img"].shape[0])
+                    loss = loss + float(args.teacher_distill_weight) * (l_emb_kd + 0.5 * l_kl_kd + l_obj_kd) * bs_cur
 
             raw_model.model[-1].set_active_classes(None)
             batch.pop("ema_k3", None)
