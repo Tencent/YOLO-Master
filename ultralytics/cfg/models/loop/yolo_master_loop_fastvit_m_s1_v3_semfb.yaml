@@ -1,0 +1,13 @@
+# YOLO-Master-Loop-M-FastViT-S1-V3-SemFB (Medium tier: ~24.8M params, targets YOLOE-11m/26m/v8m & YOLO-Worldv2-M)
+# Uses Apple MobileCLIP-S1 (fastvit_mci1, 20.87M VL-pretrained) + C=256 V3-SemFB + Zero-Overhead RepRTA.
+
+nc: 365
+scales:
+  m: [1.0, 1.0, 1024]
+
+backbone:
+  - [-1, 1, MobileCLIP2Backbone, ["fastvit_mci1", 256, "mobileclip_s1"]] # 0: MobileCLIP-S1 -> C=256
+
+head:
+  - [-1, 1, SharedLoopBlock, [256, 2, 2, 4, True, 512]] # 1: C=256, K=2, V3-SemFB
+  - [-1, 1, OpenCodaHead, [nc, 256, 16, "text", 512, True]] # 2: C=256 -> 512 MobileCLIP2-B + Zero-Overhead RepRTA
