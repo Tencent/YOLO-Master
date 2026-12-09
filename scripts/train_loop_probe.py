@@ -695,6 +695,8 @@ def main() -> None:
                 preds = ddp_model(batch["img"])
                 loss, loss_items = raw_model.criterion(preds, batch)
                 if family_teacher is not None and args.teacher_distill_weight > 0.0:
+                    from ultralytics.nn.modules.head_open import compute_free_energy
+
                     t_head = family_teacher.model[-1]
                     s_head = raw_model.model[-1]
                     t_head.set_active_classes(active_ids.to(device) if active_ids is not None else None)
@@ -707,8 +709,11 @@ def main() -> None:
                                 t_head.text_proj(t_emb.to(t_head.text_proj.weight.dtype)).float(), dim=-1
                             )
                         t_sim = t_out["sim_last"].float()  # [B, N, M]
+                        t_dE = t_out["delta_E"].float()  # [B, N] = E_1 - E_K
+                        t_drift = t_out["drift"].float()  # [B, N] = 1 - cos(V_K, V_1)
                     t_head.set_active_classes(None)
 
+                    s_first = preds["steps"][0]
                     s_last = preds["steps"][-1]
                     s_obj = s_last["obj"].float()
                     s_emb = s_last["emb"].float()
@@ -718,6 +723,7 @@ def main() -> None:
                         )
                     s_sim = s_last["sim"].float()
 
+                    # Recurrent Dynamics Distillation (RDD): align BOTH static endpoint AND step-wise (Delta E, Drift) dynamics
                     fg_t = t_obj > 0.25
                     if fg_t.any():
                         w_t = t_obj[fg_t]
@@ -736,12 +742,36 @@ def main() -> None:
                             / w_sum
                             * (t_kd * t_kd)
                         )
+                        if len(preds["steps"]) >= 2:
+                            s_tau = preds["tau"]
+                            s_e1 = compute_free_energy(s_first.get("cos_logits", s_first["sim"]), s_tau)
+                            s_ek = compute_free_energy(s_last.get("cos_logits", s_last["sim"]), s_tau)
+                            s_dE = s_e1 - s_ek
+                            # Per-image Z-score standardization makes energy dynamics scale-invariant across tiers
+                            s_dE_z = (s_dE - s_dE.mean(dim=-1, keepdim=True)) / s_dE.std(dim=-1, keepdim=True).clamp_min(1e-4)
+                            t_dE_z = (t_dE - t_dE.mean(dim=-1, keepdim=True)) / t_dE.std(dim=-1, keepdim=True).clamp_min(1e-4)
+                            l_dE_kd = (
+                                torch.nn.functional.smooth_l1_loss(s_dE_z[fg_t], t_dE_z[fg_t], reduction="none") * w_t
+                            ).sum() / w_sum
+                            s_drift = 1.0 - (s_last["emb"].float() * s_first["emb"].float()).sum(dim=-1).clamp(-1.0, 1.0)
+                            l_drift_kd = (
+                                torch.nn.functional.smooth_l1_loss(s_drift[fg_t], t_drift[fg_t], reduction="none") * w_t
+                            ).sum() / w_sum
+                            l_dyn_kd = 0.25 * (l_dE_kd + l_drift_kd)
+                        else:
+                            l_dyn_kd = s_emb.sum() * 0.0
                     else:
                         l_emb_kd = s_emb.sum() * 0.0
                         l_kl_kd = s_sim.sum() * 0.0
+                        l_dyn_kd = s_emb.sum() * 0.0
                     l_obj_kd = torch.nn.functional.mse_loss(s_obj, t_obj)
                     bs_cur = float(batch["img"].shape[0])
-                    loss = loss + float(args.teacher_distill_weight) * (l_emb_kd + 0.5 * l_kl_kd + l_obj_kd) * bs_cur
+                    loss = (
+                        loss
+                        + float(args.teacher_distill_weight)
+                        * (l_emb_kd + 0.5 * l_kl_kd + l_obj_kd + l_dyn_kd)
+                        * bs_cur
+                    )
 
             raw_model.model[-1].set_active_classes(None)
             batch.pop("ema_k3", None)
