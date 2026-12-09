@@ -117,12 +117,20 @@ class OpenLoopLoss(nn.Module):
         self.max_pseudo_unk_per_img = int(max_pseudo_unk_per_img)
         self.stal_small_boost: float = 0.0
         self.lambda_distill: float = 0.0
+        self.use_progloss: bool = False
+        self.distill_temp: float = 2.0
+        self.distill_mode: str = "logit_kl"  # "logit_kl" (dynamics-safe Top-M KL) or "low_drift_cos"
+        self.cls_neg_exempt: bool = False  # Stage-1 slow-thinking classification negative-gradient exemption
+        self.pseudo_pos_enabled: bool = False  # Stage-2 final-20%-epoch dynamic-quantile pseudo-positive promotion
+        self.pseudo_pos_start_ratio: float = 0.80
+        self.max_pseudo_pos_per_img: int = 3
 
         self.epoch_progress: float = 0.0  # Updated by trainer callback via set_epoch_progress
         self.ema_momentum: float = 0.99
         c_geo = int(m.cv_obj_out[0].in_channels) if hasattr(m, "cv_obj_out") else 96
         self.register_buffer("ema_mu", torch.zeros(c_geo, device=device))
         self.register_buffer("ema_var", torch.ones(c_geo, device=device))
+        self.register_buffer("ema_cls_conf", torch.full((max(int(self.nc), 1),), 0.60, device=device))
         self.ema_initialized: bool = False
 
         self.assigner = TaskAlignedAssigner(
@@ -396,6 +404,12 @@ class OpenLoopLoss(nn.Module):
         box_gain = getattr(self.hyp, "box", 7.5) if self.hyp is not None else 7.5
         cls_gain = getattr(self.hyp, "cls", 0.5) if self.hyp is not None else 0.5
         dfl_gain = getattr(self.hyp, "dfl", 1.5) if self.hyp is not None else 1.5
+        if self.use_progloss:
+            # Progressive Loss Balancing (YOLOE-26 style): emphasize semantic alignment early, sharpen box/DFL late
+            prog = max(0.0, min(1.0, float(self.epoch_progress)))
+            box_gain *= 0.85 + 0.40 * prog
+            dfl_gain *= 0.85 + 0.40 * prog
+            cls_gain *= 1.15 - 0.30 * prog
 
         total_box = torch.zeros(1, device=device, dtype=torch.float32)
         total_cls = torch.zeros(1, device=device, dtype=torch.float32)
@@ -403,8 +417,110 @@ class OpenLoopLoss(nn.Module):
 
         per_step_cls_elem: list[torch.Tensor] = []
         per_step_box_elem: list[torch.Tensor] = []
-        last_max_gt_iou = None
+        last_max_gt_iou = self._compute_max_gt_iou(decoded_px[-1], gt_bboxes, mask_gt)
         last_c_geo = None
+
+        e_first = compute_free_energy(steps_pred[0].get("cos_logits", steps_pred[0]["sim"]), tau)
+        e_last = compute_free_energy(steps_pred[-1].get("cos_logits", steps_pred[-1]["sim"]), tau)
+
+        # Slow-thinking missing-label protection (Scheme 3): Stage-1 Cls Negative Exemption & Stage-2 Pseudo-Positives
+        cls_neg_weight: torch.Tensor | None = None
+        pseudo_pos_mask = torch.zeros_like(fg_mask_last)
+        pseudo_pos_targets: torch.Tensor | None = None
+        cls_exempt_count = 0
+        pseudo_pos_count = 0
+
+        if self.cls_neg_exempt or (self.pseudo_pos_enabled and self.epoch_progress >= self.pseudo_pos_start_ratio):
+            with torch.no_grad():
+                ema_k3 = batch.get("ema_k3")
+                if isinstance(ema_k3, dict) and "obj" in ema_k3:
+                    slow_obj = ema_k3["obj"].to(device=device, dtype=torch.float32)
+                    slow_box_iou = ema_k3["box_iou_1_k"].to(device=device, dtype=torch.float32)
+                    slow_drift = ema_k3["drift"].to(device=device, dtype=torch.float32)
+                    slow_de = ema_k3["delta_E"].to(device=device, dtype=torch.float32)
+                    ema_sim = ema_k3.get("sim")
+                    slow_sim = (
+                        ema_sim.to(device=device, dtype=torch.float32)
+                        if (ema_sim is not None and ema_sim.shape == last_sim.shape)
+                        else last_sim.detach().float()
+                    )
+                else:
+                    slow_obj = steps_pred[-1]["obj"].detach().float()
+                    slow_box_iou = (
+                        bbox_iou(decoded_px[0].detach().float(), decoded_px[-1].detach().float(), xywh=False)
+                        .squeeze(-1)
+                        .clamp(0.0, 1.0)
+                        if k_steps >= 2
+                        else self._compute_dfl_edge_sharpness(pred_dists[-1])
+                    )
+                    cos_1_k = (
+                        (steps_pred[-1]["emb"].detach().float() * steps_pred[0]["emb"].detach().float())
+                        .sum(dim=-1)
+                        .clamp(-1.0, 1.0)
+                    )
+                    slow_drift = 1.0 - cos_1_k
+                    slow_de = (e_first.detach() - e_last.detach()) if k_steps >= 2 else torch.zeros_like(slow_obj)
+                    slow_sim = last_sim.detach().float()
+
+                unmatched_far = (~fg_mask_last) & (last_max_gt_iou < 0.1)
+
+                # Stage 1 (Zero FP Risk): exempt confident low-drift unmatched objects from negative BCE suppression
+                if self.cls_neg_exempt:
+                    c_edge_last = self._compute_dfl_edge_sharpness(pred_dists[-1])
+                    s_geo_slow = torch.sqrt((c_edge_last * slow_box_iou).clamp_min(1e-8))
+                    exempt_cand = unmatched_far & (slow_obj > 0.35) & (slow_drift < 0.35)
+                    cls_exempt_count = int(exempt_cand.sum().item())
+                    s_exempt = torch.where(
+                        exempt_cand, (slow_obj * s_geo_slow).clamp(0.0, 0.98), torch.zeros_like(slow_obj)
+                    )
+                    cls_neg_weight = (1.0 - s_exempt).pow(self.neg_gamma).unsqueeze(-1)  # [B, N, 1]
+
+                # Stage 2 (Final 20% Epochs): dynamic per-class quantile high-confidence pseudo-positive promotion
+                if self.pseudo_pos_enabled and self.epoch_progress >= self.pseudo_pos_start_ratio:
+                    nc_act = slow_sim.shape[-1]
+                    req_nc = (
+                        max(self.nc, int(active_ids.max().item()) + 1)
+                        if (active_ids is not None and active_ids.numel() > 0)
+                        else max(self.nc, nc_act)
+                    )
+                    if self.ema_cls_conf.numel() < req_nc:
+                        new_buf = torch.full((req_nc,), 0.60, device=device, dtype=torch.float32)
+                        new_buf[: self.ema_cls_conf.numel()] = self.ema_cls_conf
+                        self.ema_cls_conf = new_buf
+
+                    slow_probs = torch.sigmoid(slow_sim)  # [B, N, Nc_act]
+                    if fg_mask_last.any():
+                        pos_cls_local = target_scores_last[fg_mask_last].argmax(dim=-1)
+                        pos_probs = slow_probs[fg_mask_last].gather(1, pos_cls_local.unsqueeze(-1)).squeeze(-1)
+                        pos_cls_global = active_ids[pos_cls_local] if active_ids is not None else pos_cls_local
+                        for cid_g in pos_cls_global.unique():
+                            c_mask = pos_cls_global == cid_g
+                            c_med = float(torch.quantile(pos_probs[c_mask], 0.50).item())
+                            updated = 0.98 * float(self.ema_cls_conf[cid_g].item()) + 0.02 * c_med
+                            self.ema_cls_conf[cid_g] = min(max(updated, 0.45), 0.88)
+
+                    cls_thresh = (
+                        self.ema_cls_conf[active_ids] if active_ids is not None else self.ema_cls_conf[:nc_act]
+                    )  # [Nc_act]
+                    top_p, top_c = slow_probs.max(dim=-1)  # [B, N]
+                    dyn_thr = cls_thresh[top_c]
+                    energy_ok = (slow_de > 0.0) if k_steps >= 2 else (e_last.detach() < self.m_out)
+                    promo_cand = (
+                        unmatched_far & (slow_obj > 0.60) & (slow_box_iou > 0.85) & energy_ok & (top_p >= dyn_thr)
+                    )
+                    if promo_cand.any() and self.max_pseudo_pos_per_img > 0:
+                        rank_score = torch.where(promo_cand, top_p * slow_obj, torch.full_like(top_p, -1.0))
+                        k_p = min(self.max_pseudo_pos_per_img, rank_score.shape[1])
+                        p_vals, p_idx = torch.topk(rank_score, k=k_p, dim=1)
+                        valid_top = p_vals > 0.0
+                        cap_p = torch.zeros_like(promo_cand)
+                        cap_p.scatter_(1, p_idx, valid_top)
+                        pseudo_pos_mask = promo_cand & cap_p
+                        pseudo_pos_count = int(pseudo_pos_mask.sum().item())
+                        if pseudo_pos_count > 0:
+                            pseudo_pos_targets = torch.zeros_like(target_scores_last)
+                            soft_val = (0.5 * top_p[pseudo_pos_mask]).to(dtype=pseudo_pos_targets.dtype)
+                            pseudo_pos_targets[pseudo_pos_mask, top_c[pseudo_pos_mask]] = soft_val
 
         for t, s_pred in enumerate(steps_pred):
             wt = step_weights[t]
@@ -420,6 +536,7 @@ class OpenLoopLoss(nn.Module):
                 target_bboxes_t = target_bboxes_last
                 target_scores_t = target_scores_last
                 fg_mask_t = fg_mask_last
+                max_gt_iou_t = last_max_gt_iou
             else:
                 _, target_bboxes_t, target_scores_t, fg_mask_t, _ = self.assigner(
                     sim_t.detach().sigmoid(),
@@ -429,6 +546,7 @@ class OpenLoopLoss(nn.Module):
                     gt_bboxes,
                     mask_gt,
                 )
+                max_gt_iou_t = self._compute_max_gt_iou(pb_px_t, gt_bboxes, mask_gt)
 
             # Optional STAL small-target progressive boost (upweights < 32x32 px GT anchors in cls & box loss)
             if self.stal_small_boost > 0.0 and fg_mask_t.any():
@@ -439,8 +557,19 @@ class OpenLoopLoss(nn.Module):
                     fg_mask_t, small_w, torch.ones_like(small_w)
                 ).unsqueeze(-1)
 
-            target_scores_sum = max(target_scores_t.sum(), 1.0)
-            cls_loss_t = self.bce(sim_t.float(), target_scores_t.float()).sum() / target_scores_sum
+            eff_targets_t = (
+                torch.maximum(target_scores_t, pseudo_pos_targets)
+                if pseudo_pos_targets is not None
+                else target_scores_t
+            )
+            target_scores_sum = max(eff_targets_t.sum(), 1.0)
+            bce_raw = self.bce(sim_t.float(), eff_targets_t.float())
+            if cls_neg_weight is not None:
+                keep_full = (fg_mask_t | pseudo_pos_mask).unsqueeze(-1)
+                w_cls = torch.where(keep_full, torch.ones_like(cls_neg_weight), cls_neg_weight)
+                cls_loss_t = (bce_raw * w_cls).sum() / target_scores_sum
+            else:
+                cls_loss_t = bce_raw.sum() / target_scores_sum
 
             if fg_mask_t.sum():
                 l_iou, l_dfl = self.bbox_loss(
@@ -449,7 +578,7 @@ class OpenLoopLoss(nn.Module):
                     anchor_points,
                     target_bboxes_t / stride_tensor,
                     target_scores_t,
-                    target_scores_sum,
+                    max(target_scores_t.sum(), 1.0),
                     fg_mask_t,
                     imgsz,
                     stride_tensor,
@@ -458,7 +587,6 @@ class OpenLoopLoss(nn.Module):
                 l_iou = pd_t.sum() * 0.0
                 l_dfl = pd_t.sum() * 0.0
 
-            max_gt_iou_t = self._compute_max_gt_iou(pb_px_t, gt_bboxes, mask_gt)
             loss_obj_t, c_geo_t, dfl_reg_t = self._compute_agnostic_obj_loss(
                 obj_logits=obj_logits_t,
                 obj_probs=obj_t,
@@ -488,13 +616,10 @@ class OpenLoopLoss(nn.Module):
                 per_step_box_elem.append(box_elem)
 
             if t == k_steps - 1:
-                last_max_gt_iou = max_gt_iou_t
                 last_c_geo = c_geo_t
 
         # 2. Anti-collapse Monotonic Refinement Loss L_mono (t >= 2) + Known Energy Contraction L_contract
         loss_mono = torch.zeros(1, device=device, dtype=torch.float32)
-        e_first = compute_free_energy(steps_pred[0].get("cos_logits", steps_pred[0]["sim"]), tau)
-        e_last = compute_free_energy(steps_pred[-1].get("cos_logits", steps_pred[-1]["sim"]), tau)
 
         if k_steps >= 2 and self.lambda_mono > 0.0 and len(per_step_cls_elem) == k_steps:
             for t in range(1, k_steps):
@@ -507,17 +632,36 @@ class OpenLoopLoss(nn.Module):
                 l_contract = F.relu(e_last[fg_mask_last] - e_first[fg_mask_last].detach() + self.delta_e_contract).mean()
                 loss_mono = loss_mono + self.eta_contract * l_contract
 
-        # 2b. Optional Cross-Step Contrastive Self-Distillation (CS-SD): slow-thinking K teaches fast-thinking 1
-        #     on high-objectness foreground regions (including unlabeled long-tail objects).
+        # 2b. Dynamics-Safe Cross-Step Self-Distillation (CS-SD, Scheme 3):
+        #     Temperature-softened Top-M Logit KL teaches fast-thinking t=1 without collapsing drift D_i -> 0.
         if k_steps >= 2 and self.lambda_distill > 0.0:
             obj_w = steps_pred[-1]["obj"].detach().float()
-            fg_distill = obj_w > 0.35
-            if fg_distill.any():
-                v1 = steps_pred[0]["emb"][fg_distill].float()
-                vk = steps_pred[-1]["emb"][fg_distill].detach().float()
-                w_d = obj_w[fg_distill]
-                l_distill = ((1.0 - (v1 * vk).sum(dim=-1).clamp(-1.0, 1.0)) * w_d).sum() / w_d.sum().clamp_min(1.0)
-                loss_mono = loss_mono + self.lambda_distill * l_distill
+            drift_det = 1.0 - (
+                steps_pred[-1]["emb"].detach().float() * steps_pred[0]["emb"].detach().float()
+            ).sum(dim=-1).clamp(-1.0, 1.0)
+            if self.distill_mode == "low_drift_cos":
+                fg_distill = (obj_w > 0.35) & (drift_det < 0.25)
+                if fg_distill.any():
+                    v1 = steps_pred[0]["emb"][fg_distill].float()
+                    vk = steps_pred[-1]["emb"][fg_distill].detach().float()
+                    w_d = obj_w[fg_distill]
+                    l_distill = ((1.0 - (v1 * vk).sum(dim=-1).clamp(-1.0, 1.0)) * w_d).sum() / w_d.sum().clamp_min(1.0)
+                    loss_mono = loss_mono + self.lambda_distill * l_distill
+            else:  # "logit_kl" (default: preserves step drift D_i and energy drop delta_E on hard examples)
+                fg_distill = fg_mask_last | ((obj_w > 0.45) & (drift_det < 0.35))
+                if fg_distill.any():
+                    s_last_d = steps_pred[-1].get("cos_logits", steps_pred[-1]["sim"])[fg_distill].detach().float()
+                    s_first_d = steps_pred[0].get("cos_logits", steps_pred[0]["sim"])[fg_distill].float()
+                    m_top = min(16, s_last_d.shape[-1])
+                    top_s_k, top_idx_k = torch.topk(s_last_d, k=m_top, dim=-1)
+                    top_s_1 = torch.gather(s_first_d, dim=-1, index=top_idx_k)
+                    td = max(float(self.distill_temp), 0.5)
+                    p_k = F.softmax(top_s_k / td, dim=-1)
+                    log_p_1 = F.log_softmax(top_s_1 / td, dim=-1)
+                    kl_anc = F.kl_div(log_p_1, p_k, reduction="none").sum(dim=-1) * (td * td)
+                    w_d = torch.where(fg_mask_last[fg_distill], torch.ones_like(obj_w[fg_distill]), obj_w[fg_distill])
+                    l_distill = (kl_anc * w_d).sum() / w_d.sum().clamp_min(1.0)
+                    loss_mono = loss_mono + self.lambda_distill * l_distill
 
         # 3. Open-Set Anti-Collapse & Step-Wise Anti-Assimilation Loss L_open (post-warmup)
         loss_open = torch.zeros(1, device=device, dtype=torch.float32)
@@ -584,6 +728,8 @@ class OpenLoopLoss(nn.Module):
                 "known_obj": known_obj,
                 "bg_obj": bg_obj,
                 "pseudo_unk_count": float(pseudo_unk_count),
+                "cls_exempt_count": float(cls_exempt_count),
+                "pseudo_pos_count": float(pseudo_pos_count),
                 "tau": float(tau.detach().item()),
             }
 
