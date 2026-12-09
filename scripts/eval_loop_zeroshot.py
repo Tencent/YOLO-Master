@@ -290,7 +290,7 @@ def main() -> None:
     parser.add_argument("--conf-thresh", type=float, default=0.001)
     parser.add_argument("--iou-thresh", type=float, default=0.65)
     parser.add_argument("--max-det", type=int, default=300)
-    parser.add_argument("--max-nms", type=int, default=30000, help="Pre-NMS top-K candidates (30000 matches YOLOE/Ultralytics).")
+    parser.add_argument("--max-nms", type=int, default=10000, help="Pre-NMS top-K candidates (10000 balances speed & LVIS Fixed AP recall).")
     parser.add_argument("--score-mode", type=str, default="obj_cls", choices=["obj_cls", "cls", "obj_sqrt_cls"])
     parser.add_argument("--no-ema", action="store_true")
     parser.add_argument(
@@ -385,7 +385,7 @@ def main() -> None:
                 # Top-K multi-label selection before class-aware batched NMS (aligned with YOLOE/Ultralytics max_nms=30000)
                 flat = sc_i.reshape(-1)
                 eff_max_det = max(int(args.max_det), 1000) if args.fixed_ap else int(args.max_det)
-                k_pre = min(max(int(args.max_nms), eff_max_det * 10), flat.numel())
+                k_pre = min(max(int(args.max_nms), eff_max_det * 5), flat.numel())
                 top_vals, top_idx = torch.topk(flat, k=k_pre)
                 keep_mask = top_vals >= args.conf_thresh
                 if not keep_mask.any():
