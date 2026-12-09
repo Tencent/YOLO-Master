@@ -290,6 +290,7 @@ def main() -> None:
     parser.add_argument("--conf-thresh", type=float, default=0.001)
     parser.add_argument("--iou-thresh", type=float, default=0.65)
     parser.add_argument("--max-det", type=int, default=300)
+    parser.add_argument("--max-nms", type=int, default=30000, help="Pre-NMS top-K candidates (30000 matches YOLOE/Ultralytics).")
     parser.add_argument("--score-mode", type=str, default="obj_cls", choices=["obj_cls", "cls", "obj_sqrt_cls"])
     parser.add_argument("--no-ema", action="store_true")
     parser.add_argument(
@@ -322,8 +323,13 @@ def main() -> None:
     src_nc = int(sd[proto_keys[0]].shape[0]) if proto_keys else 365
 
     model = LoopDetectionModel(args.cfg, nc=src_nc, verbose=False).to(device)
-    model.load_state_dict(sd, strict=True)
+    missing, unexpected = model.load_state_dict(sd, strict=False)
+    allowed_zero_init = (".fb_convs.", ".fb_sem_proj.", ".fb_sem_convs.", ".alpha_geo.", ".text_adapter")
+    bad_missing = [k for k in missing if not any(tag in k for tag in allowed_zero_init)]
+    if bad_missing or unexpected:
+        raise RuntimeError(f"State dict mismatch! missing={bad_missing[:10]}, unexpected={unexpected[:10]}")
     model.model[-1].set_text_prototypes(text_emb.to(device))
+    model.model[-1].fuse_text_adapter()
     model.set_loop_steps(args.num_steps)
     model.eval()
 
@@ -376,9 +382,10 @@ def main() -> None:
                 sc_i = scores[i]  # [N, Nc]
                 bx_i = dbox_xyxy[i]  # [N, 4]
 
-                # Top-K multi-label selection before class-aware batched NMS (fast even for Nc=1203)
+                # Top-K multi-label selection before class-aware batched NMS (aligned with YOLOE/Ultralytics max_nms=30000)
                 flat = sc_i.reshape(-1)
-                k_pre = min(3000, flat.numel())
+                eff_max_det = max(int(args.max_det), 1000) if args.fixed_ap else int(args.max_det)
+                k_pre = min(max(int(args.max_nms), eff_max_det * 10), flat.numel())
                 top_vals, top_idx = torch.topk(flat, k=k_pre)
                 keep_mask = top_vals >= args.conf_thresh
                 if not keep_mask.any():
@@ -391,7 +398,7 @@ def main() -> None:
                 cand_boxes = bx_i[anc_idx]
 
                 keep = torchvision.ops.batched_nms(cand_boxes, top_vals, cls_idx, args.iou_thresh)
-                keep = keep[: args.max_det]
+                keep = keep[:eff_max_det]
 
                 final_boxes = cand_boxes[keep].cpu().numpy()
                 final_scores = top_vals[keep].cpu().numpy()
