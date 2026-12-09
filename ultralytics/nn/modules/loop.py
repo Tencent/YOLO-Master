@@ -264,6 +264,7 @@ class SharedLoopBlock(nn.Module):
         num_heads: int = 4,
         use_feedback: bool = False,
         sem_fb_dim: int = 0,
+        sem_fb_rank: int = 64,
         ch: list[int] | tuple[int, ...] | None = None,
     ) -> None:
         """Initialize SharedLoopBlock with asymmetric scale operators and Step-Private BN."""
@@ -272,14 +273,23 @@ class SharedLoopBlock(nn.Module):
             ch = use_feedback
             use_feedback = False
             sem_fb_dim = 0
+            sem_fb_rank = 64
         elif isinstance(sem_fb_dim, (list, tuple)):
             ch = sem_fb_dim
             sem_fb_dim = 0
+            sem_fb_rank = 64
+        elif isinstance(sem_fb_rank, (list, tuple)):
+            ch = sem_fb_rank
+            sem_fb_rank = 64
         self.channels = int(channels)
         self.num_steps = int(num_steps)
         self.max_steps = max(int(max_steps), self.num_steps)
         self.use_feedback = bool(use_feedback)
         self.sem_fb_dim = int(sem_fb_dim)
+        self.sem_fb_rank = min(max(8, int(sem_fb_rank)), max(self.sem_fb_dim, 8)) if self.sem_fb_dim > 0 else 0
+        self.sem_fb_tangent: bool = True
+        self.sem_fb_m_out: float = -0.40
+        self.sem_fb_beta: float = 8.0
 
         # Optional 1x1 alignment if Prelude outputs differ from unified channel width C.
         if ch is not None and any(int(ci) != self.channels for ci in ch):
@@ -330,22 +340,144 @@ class SharedLoopBlock(nn.Module):
         else:
             self.fb_convs = None
 
-        # 6. Optional V3-SemFB Semantic Hypothesis-Verification Residual Feedback:
-        #    injects sg(V^(t-1) - W_hat^(t-1)) via zero-init bottleneck 1x1->32->C (<0.05G FLOPs).
+        # 6. Optional V3-SemFB Low-Rank Algebraically Folded + Manifold-Gated Semantic Residual Feedback:
+        #    Factorizes M = A * B (B: D -> r shared linear projection, A_l: (r + 2) -> C zero-init 1x1 readout).
+        #    At inference, w_tilde_c = B * w_c in R^r is cached offline (0 GFLOPs) and Top-4 Gather runs in
+        #    r=64 dims (8x lower memory traffic, <0.28G FLOPs) with tangent-space orthogonal residual & OOD gate.
         if self.use_feedback and self.sem_fb_dim > 0:
+            self.fb_sem_proj: nn.Linear | None = nn.Linear(self.sem_fb_dim, self.sem_fb_rank, bias=False)
+            nn.init.orthogonal_(self.fb_sem_proj.weight)
             self.fb_sem_convs: nn.ModuleList | None = nn.ModuleList(
-                nn.Sequential(
-                    nn.Conv2d(self.sem_fb_dim, 32, 1, bias=False),
-                    nn.SiLU(inplace=True),
-                    nn.Conv2d(32, self.channels, 1, bias=True),
-                )
-                for _ in range(3)
+                nn.Sequential(nn.Conv2d(self.sem_fb_rank + 2, self.channels, 1, bias=True)) for _ in range(3)
             )
             for block in self.fb_sem_convs:
                 nn.init.zeros_(block[-1].weight)
                 nn.init.zeros_(block[-1].bias)
         else:
+            self.fb_sem_proj = None
             self.fb_sem_convs = None
+        self._sem_fb_cache: dict[str, object] = {}
+
+    def clear_sem_fb_cache(self) -> None:
+        """Invalidate offline-folded V3-SemFB prototype and projection caches."""
+        self._sem_fb_cache.clear()
+
+    def train(self, mode: bool = True) -> SharedLoopBlock:
+        """Toggle train/eval mode and clear offline V3-SemFB inference caches whenever entering train or eval."""
+        self.clear_sem_fb_cache()
+        return super().train(mode)
+
+    def build_sem_feedback_maps(
+        self,
+        sem_obj: dict[str, torch.Tensor],
+        feats: list[torch.Tensor],
+        protos: torch.Tensor,
+        tau: torch.Tensor | float = 16.0,
+        text_proj: nn.Module | None = None,
+        top_k: int = 4,
+    ) -> list[torch.Tensor]:
+        """Compute low-rank folded, manifold-gated tangent semantic residual maps ``[B, r+2, H_l, W_l]``.
+
+        Algebraic equivalence:
+            ``B(alpha_par * V_i - sum_{c in TopK} p_{i,c} w_c) == alpha_par * (B V_i) - sum_{c in TopK} p_{i,c} (B w_c)``
+        where ``alpha_par = <V_i, W_hat_i>`` projects ``V_i - W_hat_i`` onto the tangent space ``T_{V_i} S^{D-1}``
+        (or ``alpha_par = 1`` when ``self.sem_fb_tangent`` is False). Multiplies by the in-manifold gate
+        ``g_i = O_i * sigmoid(beta * (m_out - E_cal_i))`` so background and OOD regions are not pulled toward
+        fabricated known prototypes, and appends ``[g_i * (1 - <V_i, W_hat_i>), g_i * ||W_hat_i||_2]``.
+        """
+        if self.fb_sem_proj is None:
+            raise RuntimeError("build_sem_feedback_maps called on SharedLoopBlock without V3-SemFB enabled.")
+
+        cos_logits = sem_obj["cos_logits"].detach().float()  # [B, N, Nc]
+        o_prev = sem_obj["obj"].detach().float()  # [B, N]
+        nc = max(int(cos_logits.shape[-1]), 1)
+        tau_f = torch.as_tensor(tau, device=cos_logits.device, dtype=torch.float32).clamp(1.0, 30.0)
+
+        # 1. Vocabulary-invariant free energy & in-manifold confidence gate g_i in (0, 1)
+        e_raw = -torch.logsumexp(cos_logits, dim=-1) / tau_f  # [B, N]
+        e_cal = e_raw + math.log(nc / 160.0) / tau_f
+        gate = (o_prev * torch.sigmoid(self.sem_fb_beta * (self.sem_fb_m_out - e_cal))).unsqueeze(-1)  # [B, N, 1]
+
+        # 2. Top-K hypothesis distribution & exact inner product <V_i, W_hat_i> from cos_logits / tau
+        k = min(int(top_k), nc)
+        top_vals, top_idx = torch.topk(cos_logits, k=k, dim=-1)  # [B, N, k]
+        top_probs = torch.softmax(top_vals, dim=-1)  # [B, N, k]
+        dot_vw = (top_probs * (top_vals / tau_f)).sum(dim=-1, keepdim=True)  # [B, N, 1] == <V_i, W_hat_i>
+
+        # 3. Low-rank prototype projection w_tilde = B * w_c in R^r (offline cached in eval -> 0 GFLOPs)
+        proj_dtype = self.fb_sem_proj.weight.dtype
+        w_det = protos.detach()
+        if not self.training:
+            p_key = (w_det.data_ptr(), tuple(w_det.shape), w_det._version)
+            if self._sem_fb_cache.get("p_key") == p_key:
+                w_proj = self._sem_fb_cache["w_proj"]
+                w_proj_norms = self._sem_fb_cache["w_proj_norms"]
+            else:
+                with torch.no_grad():
+                    w_proj = self.fb_sem_proj(w_det.to(dtype=proj_dtype)).float()
+                    w_proj_norms = w_proj.norm(dim=-1).clamp_min(1e-6)
+                self._sem_fb_cache["p_key"] = p_key
+                self._sem_fb_cache["w_proj"] = w_proj
+                self._sem_fb_cache["w_proj_norms"] = w_proj_norms
+        else:
+            w_proj = self.fb_sem_proj(w_det.to(dtype=proj_dtype)).float()  # [Nc, r] (grad wrt fb_sem_proj!)
+            w_proj_norms = w_proj.detach().norm(dim=-1).clamp_min(1e-6)
+
+        # 4. Low-rank visual projection v_tilde = B * V_i in R^r (folds B @ text_proj in eval when available)
+        if (
+            not self.training
+            and text_proj is not None
+            and hasattr(text_proj, "weight")
+            and "emb" in sem_obj
+            and "emb_proj_norm" in sem_obj
+        ):
+            tp_w = text_proj.weight.detach()
+            tp_key = (tp_w.data_ptr(), tuple(tp_w.shape), tp_w._version)
+            if self._sem_fb_cache.get("tp_key") == tp_key:
+                bp_w = self._sem_fb_cache["bp_w"]
+            else:
+                with torch.no_grad():
+                    bp_w = torch.matmul(self.fb_sem_proj.weight.detach().float(), tp_w.float())
+                self._sem_fb_cache["tp_key"] = tp_key
+                self._sem_fb_cache["bp_w"] = bp_w
+            v_proj = F.linear(sem_obj["emb"].detach().float(), bp_w) / sem_obj[
+                "emb_proj_norm"
+            ].detach().float().clamp_min(1e-12)
+        else:
+            if "emb_match" in sem_obj and sem_obj["emb_match"].shape[-1] == self.sem_fb_dim:
+                v_prev = sem_obj["emb_match"].detach()
+            else:
+                v_raw = sem_obj["emb"].detach()
+                if text_proj is not None and v_raw.shape[-1] != self.sem_fb_dim:
+                    with torch.no_grad():
+                        v_prev = F.normalize(text_proj(v_raw).float(), dim=-1)
+                else:
+                    v_prev = v_raw
+            v_proj = self.fb_sem_proj(v_prev.to(dtype=proj_dtype)).float()  # [B, N, r]
+
+        # 5. Gather in r=64 space ([B, N, 4, 64] -> 8x lower memory bandwidth than 512-D)
+        w_sel = w_proj[top_idx]  # [B, N, k, r]
+        w_hat_proj = (top_probs.unsqueeze(-1) * w_sel).sum(dim=-2)  # [B, N, r]
+
+        alpha_par = dot_vw if self.sem_fb_tangent else torch.ones_like(dot_vw)
+        resid_proj = alpha_par * v_proj - w_hat_proj  # [B, N, r]
+        radial_gap = (1.0 - dot_vw).clamp(0.0, 2.0)  # [B, N, 1]
+
+        denom_norm = (top_probs * w_proj_norms[top_idx]).sum(dim=-1, keepdim=True).clamp_min(1e-6)
+        cons_norm = (w_hat_proj.detach().norm(dim=-1, keepdim=True) / denom_norm).clamp(0.0, 1.0)  # [B, N, 1]
+
+        packet = torch.cat([gate * resid_proj, gate * radial_gap, gate * cons_norm], dim=-1)  # [B, N, r+2]
+        packet = packet.transpose(1, 2).contiguous()  # [B, r+2, N]
+
+        bs, ch_fb, _ = packet.shape
+        sem_maps: list[torch.Tensor] = []
+        offset = 0
+        for f in feats:
+            h_l, w_l = f.shape[-2], f.shape[-1]
+            n_l = h_l * w_l
+            sem_maps.append(packet[:, :, offset : offset + n_l].view(bs, ch_fb, h_l, w_l))
+            offset += n_l
+        return sem_maps
 
     def prepare_anchors(self, feats: list[torch.Tensor]) -> list[torch.Tensor]:
         """Project Prelude features to unified hidden width ``C`` if needed."""
@@ -515,7 +647,9 @@ class MobileCLIP2Backbone(nn.Module):
 
     PRESET_CKPTS: dict[str, str] = {
         "mobileclip2_s0": "/comp_robot/home/xu.lin/ckpts/MobileCLIP2-S0/mobileclip2_s0.pt",
+        "mobileclip_s1": "/comp_robot/home/xu.lin/ckpts/MobileCLIP-S1/mobileclip_s1.pt",
         "mobileclip2_s2": "/comp_robot/home/xu.lin/ckpts/MobileCLIP2-S2/mobileclip2_s2.pt",
+        "mobileclip2_s3": "/comp_robot/home/xu.lin/ckpts/MobileCLIP2-S3/mobileclip2_s3.pt",
         "mobileclip2_s4": "/comp_robot/home/xu.lin/ckpts/MobileCLIP2-S4/mobileclip2_s4.pt",
     }
 
@@ -534,21 +668,38 @@ class MobileCLIP2Backbone(nn.Module):
 
         self.model_name = str(model_name)
         self.out_channels = int(out_channels)
-        self.backbone = timm.create_model(self.model_name, pretrained=False, features_only=True, out_indices=(1, 2, 3))
+        use_timm_pretrained = str(ckpt_path) == "timm_in1k"
+        self.backbone = timm.create_model(
+            self.model_name, pretrained=use_timm_pretrained, features_only=True, out_indices=(1, 2, 3)
+        )
 
-        resolved_ckpt = os.environ.get("MOBILECLIP2_CKPT") or self.PRESET_CKPTS.get(str(ckpt_path), str(ckpt_path))
-        self.loaded_tensors = 0
+        resolved_ckpt = (
+            ""
+            if use_timm_pretrained
+            else (os.environ.get("MOBILECLIP2_CKPT") or self.PRESET_CKPTS.get(str(ckpt_path), str(ckpt_path)))
+        )
+        self.loaded_tensors = len(self.backbone.state_dict()) if use_timm_pretrained else 0
         if resolved_ckpt and Path(resolved_ckpt).exists():
             from timm.models.fastvit import checkpoint_filter_fn
 
             ckpt = torch.load(resolved_ckpt, map_location="cpu", weights_only=False)
             sd = ckpt.get("state_dict", ckpt) if isinstance(ckpt, dict) else ckpt
-            vis_sd = {k.replace("image_encoder.model.", ""): v for k, v in sd.items() if k.startswith("image_encoder.model.")}
+            vis_sd = {}
+            is_timm_trunk = False
+            for prefix in ("image_encoder.model.", "module.visual.trunk.", "visual.trunk."):
+                matched = {k[len(prefix) :]: v for k, v in sd.items() if k.startswith(prefix)}
+                if matched:
+                    vis_sd = matched
+                    is_timm_trunk = "visual.trunk." in prefix
+                    break
             if vis_sd:
-                base = timm.create_model(self.model_name, pretrained=False)
-                filt = checkpoint_filter_fn(vis_sd, base)
-                base.load_state_dict(filt, strict=False)
-                b_sd = base.state_dict()
+                if is_timm_trunk:
+                    b_sd = vis_sd
+                else:
+                    base = timm.create_model(self.model_name, pretrained=False)
+                    filt = checkpoint_filter_fn(vis_sd, base)
+                    base.load_state_dict(filt, strict=False)
+                    b_sd = base.state_dict()
                 f_sd = self.backbone.state_dict()
                 remapped = {}
                 for k, v in b_sd.items():
