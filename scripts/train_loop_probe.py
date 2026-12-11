@@ -390,6 +390,18 @@ def main() -> None:
         action="store_true",
         help="Use EMA teacher at K=3 steps to generate slow-thinking exemption & promotion signals.",
     )
+    parser.add_argument(
+        "--text-jitter",
+        type=float,
+        default=0.0,
+        help="Hyperspherical Gaussian jitter std applied to active text prototypes during training (e.g. 0.03) to prevent phrase memorization.",
+    )
+    parser.add_argument(
+        "--tau-max",
+        type=float,
+        default=0.0,
+        help="Optional upper clamp on learnable logit temperature tau after each step (e.g. 15.0) to prevent zero-shot calibration collapse; 0 disables.",
+    )
     parser.add_argument("--save-dir", type=Path, default=Path("runs/loop_probe/default"))
     args = parser.parse_args()
 
@@ -691,6 +703,28 @@ def main() -> None:
             else:
                 batch.pop("ema_k3", None)
 
+            # Optional Hyperspherical Text Prototype Jitter (prevents 45K phrase memorization)
+            saved_protos: torch.Tensor | None = None
+            head_ref = raw_model.model[-1]
+            if args.text_jitter > 0.0 and getattr(head_ref, "text_prototypes", None) is not None:
+                with torch.no_grad():
+                    if active_ids is not None:
+                        dev_ids = active_ids.to(device)
+                        saved_protos = head_ref.text_prototypes[dev_ids].clone()
+                        jittered = torch.nn.functional.normalize(
+                            saved_protos.float() + torch.randn_like(saved_protos.float()) * float(args.text_jitter),
+                            dim=-1,
+                        ).to(dtype=saved_protos.dtype)
+                        head_ref.text_prototypes[dev_ids] = jittered
+                    else:
+                        saved_protos = head_ref.text_prototypes.clone()
+                        head_ref.text_prototypes.copy_(
+                            torch.nn.functional.normalize(
+                                saved_protos.float() + torch.randn_like(saved_protos.float()) * float(args.text_jitter),
+                                dim=-1,
+                            ).to(dtype=saved_protos.dtype)
+                        )
+
             with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
                 preds = ddp_model(batch["img"])
                 loss, loss_items = raw_model.criterion(preds, batch)
@@ -777,10 +811,18 @@ def main() -> None:
             batch.pop("ema_k3", None)
 
             scaler.scale(loss).backward()
+            if saved_protos is not None and getattr(head_ref, "text_prototypes", None) is not None:
+                with torch.no_grad():
+                    if active_ids is not None:
+                        head_ref.text_prototypes[active_ids.to(device)] = saved_protos
+                    else:
+                        head_ref.text_prototypes.copy_(saved_protos)
             scaler.unscale_(optimizer)
             torch.nn.utils.clip_grad_norm_(ddp_model.parameters(), max_norm=10.0)
             scaler.step(optimizer)
             scaler.update()
+            if args.tau_max > 0.0 and hasattr(raw_model.model[-1], "logit_scale"):
+                raw_model.model[-1].logit_scale.data.clamp_(max=math.log(float(args.tau_max)))
             if ema is not None:
                 ema.update(raw_model)
 

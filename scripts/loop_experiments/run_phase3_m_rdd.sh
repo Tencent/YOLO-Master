@@ -29,6 +29,7 @@ mkdir -p "$SAVE_DIR"
   --stal-small-boost 1.0 --use-progloss --multi-scale --lambda-distill 0.2 \
   --num-steps 2 --p-step3 0.15 --use-ema \
   --epochs 15 --close-mosaic 4 --batch 192 --workers 8 \
-  --lr0 4e-4 --backbone-lr-scale 0.2 --reprta-lr-scale 0.1 --weight-decay 5e-4 \
+  --lr0 4e-4 --backbone-lr-scale 0.1 --reprta-lr-scale 0.1 --weight-decay 5e-4 \
+  --text-jitter 0.03 --tau-max 15.0 \
   --eval-interval 5 --log-steps 300 --amp-dtype bf16 \
   --save-dir "$SAVE_DIR"

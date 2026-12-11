@@ -292,6 +292,18 @@ def main() -> None:
     parser.add_argument("--max-det", type=int, default=300)
     parser.add_argument("--max-nms", type=int, default=10000, help="Pre-NMS top-K candidates (10000 balances speed & LVIS Fixed AP recall).")
     parser.add_argument("--score-mode", type=str, default="obj_cls", choices=["obj_cls", "cls", "obj_sqrt_cls"])
+    parser.add_argument(
+        "--eval-tau-scale",
+        type=float,
+        default=1.0,
+        help="Optional post-hoc logit temperature multiplier for zero-training calibration (e.g. 0.85).",
+    )
+    parser.add_argument(
+        "--eval-bias-shift",
+        type=float,
+        default=0.0,
+        help="Optional post-hoc logit bias shift for zero-training calibration (e.g. +0.5).",
+    )
     parser.add_argument("--no-ema", action="store_true")
     parser.add_argument(
         "--lvis-minival",
@@ -363,7 +375,10 @@ def main() -> None:
                 out = model(imgs)
 
             dbox_xyxy = xywh2xyxy(out["dbox"].float().transpose(1, 2))  # [B, N, 4]
-            cls_probs = torch.sigmoid(out["sim_last"].float())  # [B, N, Nc]
+            logits = out["sim_last"].float()
+            if args.eval_tau_scale != 1.0 or args.eval_bias_shift != 0.0:
+                logits = logits * float(args.eval_tau_scale) + float(args.eval_bias_shift)
+            cls_probs = torch.sigmoid(logits)  # [B, N, Nc]
             obj_k = out["obj_last"].float().unsqueeze(-1)  # [B, N, 1]
 
             if args.score_mode == "obj_cls":
