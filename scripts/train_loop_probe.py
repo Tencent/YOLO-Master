@@ -39,6 +39,7 @@ from ultralytics.cfg import get_cfg
 from ultralytics.data.build import build_dataloader, build_yolo_dataset
 from ultralytics.data.utils import check_det_dataset
 from ultralytics.nn.tasks import LoopDetectionModel
+from ultralytics.utils.metrics import bbox_iou
 from ultralytics.utils.metrics_open import compute_auroc_fpr95, compute_obj_health_stats, compute_owod_metrics
 from ultralytics.utils.ops import xywh2xyxy
 from ultralytics.utils.torch_utils import ModelEMA
@@ -211,6 +212,40 @@ def evaluate_open_probe(
     return metrics
 
 
+@torch.no_grad()
+def _compute_ema_k3_teacher(
+    ema_model: LoopDetectionModel,
+    imgs: torch.Tensor,
+    active_ids: torch.Tensor | None,
+    amp_dtype: torch.dtype,
+    use_amp: bool,
+) -> dict[str, torch.Tensor]:
+    """Run EMA teacher at ``K=3`` slow-thinking steps to generate missing-label exemption & promotion signals."""
+    ema_model.eval()
+    prev_k = ema_model.get_loop_block().num_steps if ema_model.get_loop_block() is not None else 2
+    ema_model.set_loop_steps(3)
+    ema_head = ema_model.model[-1]
+    ema_head.set_active_classes(active_ids.to(imgs.device) if active_ids is not None else None)
+    try:
+        with torch.amp.autocast(device_type=imgs.device.type, dtype=amp_dtype, enabled=use_amp):
+            out3 = ema_model(imgs)
+            b1_dist = ema_head.forward_box(out3["first_feats"], f0=out3.get("f0"))["box_dist"]
+            dbox1 = ema_head.decode_boxes(b1_dist, out3["first_feats"])
+        box1_xyxy = xywh2xyxy(dbox1.float().transpose(1, 2))
+        box3_xyxy = xywh2xyxy(out3["dbox"].float().transpose(1, 2))
+        iou_1_3 = bbox_iou(box1_xyxy, box3_xyxy, xywh=False).squeeze(-1).clamp(0.0, 1.0)
+        return {
+            "obj": out3["obj_last"].detach().float(),
+            "sim": out3["sim_last"].detach().float(),
+            "drift": out3["drift"].detach().float(),
+            "delta_E": out3["delta_E"].detach().float(),
+            "box_iou_1_k": iou_1_3.detach().float(),
+        }
+    finally:
+        ema_head.set_active_classes(None)
+        ema_model.set_loop_steps(prev_k)
+
+
 def main() -> None:
     """CLI entrypoint for YOLO-Master-Loop DDP probe training."""
     parser = argparse.ArgumentParser(description="Train and probe YOLO-Master-Loop on VOC-COCO Task-1.")
@@ -226,6 +261,12 @@ def main() -> None:
     parser.add_argument("--weight-decay", type=float, default=5e-4)
     parser.add_argument("--eval-interval", type=int, default=10)
     parser.add_argument("--close-mosaic", type=int, default=15, help="Disable mosaic for final N epochs.")
+    parser.add_argument(
+        "--p-step1",
+        type=float,
+        default=0.0,
+        help="Stochastic Step Dropout probability of running K=1 per batch (e.g. 0.25) to boost K=1 early-exit AP.",
+    )
     parser.add_argument("--p-step3", type=float, default=0.0, help="Probability of sampling K=3 per batch for TTS.")
     parser.add_argument("--use-ema", action="store_true", help="Enable ModelEMA weight smoothing.")
     parser.add_argument("--amp-dtype", type=str, default="bf16", choices=["bf16", "fp16", "fp32"])
@@ -258,16 +299,123 @@ def main() -> None:
         help="LR multiplier for pretrained vision backbone (e.g., 0.2 for MobileCLIP2-S0).",
     )
     parser.add_argument(
+        "--reprta-lr-scale",
+        type=float,
+        default=1.0,
+        help="LR multiplier for RepRTA text_adapter (e.g., 0.1 to prevent long-schedule LVIS drift).",
+    )
+    parser.add_argument(
         "--dynamic-vocab",
         type=int,
         default=0,
-        help="Dynamic batch vocabulary size M (e.g. 128) for Region-Text Grounding; 0 disables.",
+        help="Dynamic batch vocabulary size M (e.g. 128 or 160) for Region-Text Grounding; 0 disables.",
+    )
+    parser.add_argument(
+        "--dynamic-vocab-core",
+        type=int,
+        default=0,
+        help="Stratified hard-negative core boundary (e.g. 365 for O365): samples 50%% negatives from [0, core) and 50%% from [core, nc).",
     )
     parser.add_argument(
         "--stal-small-boost",
         type=float,
         default=0.0,
         help="STAL small-target (<32x32 px) progressive weight boost in OpenLoopLoss (e.g. 1.0).",
+    )
+    parser.add_argument(
+        "--lambda-distill",
+        type=float,
+        default=0.0,
+        help="Cross-Step Self-Distillation (CS-SD) weight from step K to step 1 on foreground regions (e.g. 0.2).",
+    )
+    parser.add_argument(
+        "--hard-neg-ratio",
+        type=float,
+        default=0.0,
+        help="Fraction of dynamic-vocab negatives mined from semantic hard neighbors (cos in [0.45, 0.93], synonym-safe).",
+    )
+    parser.add_argument(
+        "--use-progloss",
+        action="store_true",
+        help="Enable Progressive Loss Balancing (semantic early -> box/DFL AP75 sharpening late).",
+    )
+    parser.add_argument(
+        "--multi-scale",
+        action="store_true",
+        help="Enable DDP-synchronized multi-scale training (stride-32 multiples in [512, 768]).",
+    )
+    parser.add_argument(
+        "--teacher-cfg",
+        type=str,
+        default="",
+        help="Optional larger family tier YAML (e.g. Ultra/XLarge) for Top-Down Family Distillation.",
+    )
+    parser.add_argument(
+        "--teacher-weights",
+        type=str,
+        default="",
+        help="Optional frozen teacher checkpoint .pt for Top-Down Family Distillation (U -> L/M/S/N).",
+    )
+    parser.add_argument(
+        "--teacher-distill-weight",
+        type=float,
+        default=1.0,
+        help="Weight for Top-Down Family Distillation loss (hyperspherical emb + soft KL + obj).",
+    )
+    parser.add_argument(
+        "--distill-temp",
+        type=float,
+        default=2.0,
+        help="Temperature tau_d for dynamics-safe CS-SD Top-M Logit KL distillation (default 2.0).",
+    )
+    parser.add_argument(
+        "--distill-mode",
+        type=str,
+        default="logit_kl",
+        choices=["logit_kl", "low_drift_cos"],
+        help="CS-SD mode: 'logit_kl' (default, preserves step drift) or 'low_drift_cos'.",
+    )
+    parser.add_argument(
+        "--cls-neg-exempt",
+        action="store_true",
+        help="Stage-1 slow-thinking classification negative-gradient exemption for missing O365/GoldG labels.",
+    )
+    parser.add_argument(
+        "--pseudo-pos",
+        action="store_true",
+        help="Stage-2 final-20%%-epoch dynamic per-class quantile pseudo-positive promotion.",
+    )
+    parser.add_argument(
+        "--ema-slow-teacher",
+        action="store_true",
+        help="Use EMA teacher at K=3 steps to generate slow-thinking exemption & promotion signals.",
+    )
+    parser.add_argument(
+        "--text-jitter",
+        type=float,
+        default=0.0,
+        help="Hyperspherical Gaussian jitter std applied to active text prototypes during training (e.g. 0.03) to prevent phrase memorization.",
+    )
+    parser.add_argument(
+        "--tau-max",
+        type=float,
+        default=0.0,
+        help="Optional upper clamp on learnable logit temperature tau after each step (e.g. 15.0) to prevent zero-shot calibration collapse; 0 disables.",
+    )
+    parser.add_argument(
+        "--backbone-molora",
+        action="store_true",
+        help="Freeze pretrained MobileCLIP2 backbone and inject YOLO-PEFT MoLoRA into Stage 3-4 semantic Conv2d layers (Neck/Loop/Head remain fully trainable).",
+    )
+    parser.add_argument("--molora-rank", type=int, default=8, help="LoRA rank r for --backbone-molora (default 8).")
+    parser.add_argument("--molora-experts", type=int, default=4, help="Number of MoLoRA experts (default 4).")
+    parser.add_argument("--molora-top-k", type=int, default=2, help="Top-K active experts per token/feature (default 2).")
+    parser.add_argument(
+        "--molora-router",
+        type=str,
+        default="linear",
+        choices=["linear", "spatial", "hybrid"],
+        help="Router type for --backbone-molora (default linear).",
     )
     parser.add_argument("--save-dir", type=Path, default=Path("runs/loop_probe/default"))
     args = parser.parse_args()
@@ -345,8 +493,98 @@ def main() -> None:
     model.criterion.lambda_mono = float(args.lambda_mono)
     model.criterion.eta = float(args.eta_anti_assim)
     model.criterion.stal_small_boost = float(args.stal_small_boost)
+    model.criterion.lambda_distill = float(args.lambda_distill)
+    model.criterion.use_progloss = bool(args.use_progloss)
+    model.criterion.distill_temp = float(args.distill_temp)
+    model.criterion.distill_mode = str(args.distill_mode)
+    model.criterion.cls_neg_exempt = bool(args.cls_neg_exempt)
+    model.criterion.pseudo_pos_enabled = bool(args.pseudo_pos)
     if args.freeze_obj:
         model.criterion.alpha_bg = 0.0
+
+    # Optional YOLO-PEFT MoLoRA on pretrained MobileCLIP2 backbone Stage 3-4 (locks zero-shot hypersphere against overfitting)
+    if args.backbone_molora:
+        bb = getattr(model.model[0], "backbone", None)
+        if bb is None:
+            raise RuntimeError("--backbone-molora requires a MobileCLIP2Backbone at model.model[0].backbone.")
+        from ultralytics.nn.peft.molora import MoLoRAConfig, get_peft_molora_model
+
+        target_names = [
+            n
+            for n, m in bb.named_modules()
+            if (
+                ("stages_2" in n or "stages_3" in n)
+                and any(tok in n for tok in (".mlp.fc1", ".mlp.fc2"))
+                and isinstance(m, torch.nn.Conv2d)
+                and m.groups == 1
+            )
+        ]
+        if not target_names:
+            raise RuntimeError("--backbone-molora found 0 target Conv2d/Linear layers in stages_2/stages_3.")
+        molora_cfg = MoLoRAConfig(
+            r=int(args.molora_rank),
+            alpha=float(args.molora_rank * 2),
+            num_experts=int(args.molora_experts),
+            top_k=min(int(args.molora_top_k), int(args.molora_experts)),
+            router_type=str(args.molora_router),
+            target_modules=target_names,
+            balance_loss_coef=0.01,
+        )
+        get_peft_molora_model(bb, molora_cfg)
+        if is_main:
+            bb_train = sum(p.numel() for p in bb.parameters() if p.requires_grad) / 1e6
+            bb_total = sum(p.numel() for p in bb.parameters()) / 1e6
+            head_train = sum(p.numel() for p in model.model[1:].parameters() if p.requires_grad) / 1e6
+            print(
+                f"[YOLO-PEFT MoLoRA] Wrapped {len(target_names)} Stage 3-4 backbone layers "
+                f"(r={args.molora_rank}, E={args.molora_experts}, top_k={molora_cfg.top_k}, router={args.molora_router}) | "
+                f"Backbone trainable: {bb_train:.2f}M / {bb_total:.2f}M | Neck+Loop+Head trainable: {head_train:.2f}M"
+            )
+
+    # Optional frozen Top-Down Family Teacher (e.g. Ultra/XLarge -> M/S/N) on shared 512-d hypersphere
+    family_teacher: LoopDetectionModel | None = None
+    if args.teacher_cfg and args.teacher_weights:
+        t_ckpt = torch.load(args.teacher_weights, map_location="cpu", weights_only=False)
+        t_sd = t_ckpt.get("ema", t_ckpt.get("model", t_ckpt))
+        t_sd = {k: v for k, v in t_sd.items() if not k.startswith("criterion.")}
+        t_proto_key = next((k for k in t_sd if k.endswith(".prototypes")), None)
+        t_nc = int(t_sd[t_proto_key].shape[0]) if t_proto_key is not None else nc
+        family_teacher = LoopDetectionModel(args.teacher_cfg, nc=t_nc, verbose=False)
+        family_teacher.load_state_dict(t_sd, strict=False)
+        if args.text_prototypes:
+            family_teacher.model[-1].set_text_prototypes(model.model[-1].prototypes.detach().cpu())
+        family_teacher.set_loop_steps(args.num_steps)
+        family_teacher.to(device).eval()
+        for p in family_teacher.parameters():
+            p.requires_grad = False
+        if is_main:
+            t_params = sum(p.numel() for p in family_teacher.parameters()) / 1e6
+            print(
+                f"[FamilyKD] Loaded frozen teacher {args.teacher_cfg} ({t_params:.2f}M) from {args.teacher_weights} "
+                f"(weight={args.teacher_distill_weight})."
+            )
+
+    # Precompute synonym-safe semantic hard-negative lookup table [Nc, K_hn] from prototypes (cos in [0.45, 0.93])
+    hard_neg_table: torch.Tensor | None = None
+    if args.hard_neg_ratio > 0.0 and args.dynamic_vocab > 0 and args.dynamic_vocab < nc:
+        with torch.no_grad():
+            w_all = torch.nn.functional.normalize(model.model[-1].prototypes.detach().float(), dim=-1).to(device)
+            k_hn = min(24, max(1, nc - 1))
+            chunks = []
+            for s0 in range(0, nc, 2048):
+                s1 = min(s0 + 2048, nc)
+                sim_c = torch.matmul(w_all[s0:s1], w_all.t())  # [chunk, Nc]
+                # Mask self and near-exact synonyms (cos > 0.93) to prevent false-negative synonym suppression
+                sim_c.masked_fill_(sim_c > 0.93, -2.0)
+                top_idx = torch.topk(sim_c, k=k_hn, dim=-1).indices.cpu().to(torch.int32)
+                chunks.append(top_idx)
+            hard_neg_table = torch.cat(chunks, dim=0)  # [Nc, k_hn] on CPU
+            del w_all
+        if is_main:
+            print(
+                f"[HardNeg] Built synonym-safe semantic hard-negative table {tuple(hard_neg_table.shape)} "
+                f"(ratio={args.hard_neg_ratio:.2f}, cos<=0.93)."
+            )
 
     if world_size > 1:
         ddp_model: torch.nn.Module = DDP(
@@ -357,31 +595,45 @@ def main() -> None:
     else:
         ddp_model = model
 
-    if args.backbone_lr_scale != 1.0:
-        bb_params, other_params = [], []
+    if args.backbone_lr_scale != 1.0 or args.reprta_lr_scale != 1.0:
+        bb_params, reprta_params, other_params = [], [], []
         for name, p in ddp_model.named_parameters():
             if not p.requires_grad:
                 continue
             if ".model.0.backbone." in name or name.startswith("model.0.backbone."):
                 bb_params.append(p)
+            elif "text_adapter" in name:
+                reprta_params.append(p)
             else:
                 other_params.append(p)
-        param_groups = [
-            {"params": bb_params, "lr": args.lr0 * args.backbone_lr_scale, "lr_scale": float(args.backbone_lr_scale)},
-            {"params": other_params, "lr": args.lr0, "lr_scale": 1.0},
-        ]
+        param_groups = []
+        if bb_params:
+            param_groups.append(
+                {"params": bb_params, "lr": args.lr0 * args.backbone_lr_scale, "lr_scale": float(args.backbone_lr_scale)}
+            )
+        if reprta_params:
+            param_groups.append(
+                {
+                    "params": reprta_params,
+                    "lr": args.lr0 * args.reprta_lr_scale,
+                    "lr_scale": float(args.reprta_lr_scale),
+                    "weight_decay": max(args.weight_decay, 1e-2),
+                }
+            )
+        if other_params:
+            param_groups.append({"params": other_params, "lr": args.lr0, "lr_scale": 1.0})
         optimizer = torch.optim.AdamW(param_groups, lr=args.lr0, weight_decay=args.weight_decay)
         if is_main:
             print(
-                f"[Optimizer] Differential LR enabled: {len(bb_params)} backbone tensors "
-                f"(scale={args.backbone_lr_scale}), {len(other_params)} neck/head tensors (scale=1.0)."
+                f"[Optimizer] Differential LR: {len(bb_params)} backbone (scale={args.backbone_lr_scale}), "
+                f"{len(reprta_params)} RepRTA (scale={args.reprta_lr_scale}), {len(other_params)} neck/head (scale=1.0)."
             )
     else:
         optimizer = torch.optim.AdamW(ddp_model.parameters(), lr=args.lr0, weight_decay=args.weight_decay)
     use_amp = device.type == "cuda" and args.amp_dtype != "fp32"
     amp_dtype = torch.bfloat16 if args.amp_dtype == "bf16" else torch.float16
     scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda" and args.amp_dtype == "fp16"))
-    ema = ModelEMA(model) if (is_main and args.use_ema) else None
+    ema = ModelEMA(model) if ((is_main or args.ema_slow_teacher) and (args.use_ema or args.ema_slow_teacher)) else None
 
     log_file = args.save_dir / "probe_metrics.jsonl"
     mosaic_closed = False
@@ -417,33 +669,73 @@ def main() -> None:
 
         for batch in train_loader:
             batch["img"] = batch["img"].to(device, non_blocking=True).float() / 255.0
+            if args.multi_scale and not mosaic_closed:
+                ms_choices = (512, 544, 576, 608, 640, 672, 704, 736, 768)
+                sz_draw = ms_choices[int(torch.randint(0, len(ms_choices), (1,)).item())] if is_main else args.imgsz
+                sz_t = torch.tensor([sz_draw], device=device, dtype=torch.int32)
+                if world_size > 1:
+                    dist.broadcast(sz_t, src=0)
+                target_sz = int(sz_t.item())
+                if target_sz != batch["img"].shape[-1]:
+                    batch["img"] = torch.nn.functional.interpolate(
+                        batch["img"], size=(target_sz, target_sz), mode="bilinear", align_corners=False
+                    )
             optimizer.zero_grad(set_to_none=True)
 
-            # Optional stochastic K=3 sampling (synchronized across DDP ranks) for smooth Test-Time Scaling
+            # DDP-synchronized Stochastic Step Dropout (p_step1 -> K=1) & Test-Time Scaling (p_step3 -> K=3)
             step_k = args.num_steps
-            if args.p_step3 > 0.0 and args.num_steps == 2:
-                flag = torch.tensor(
-                    [1 if (is_main and torch.rand(1).item() < args.p_step3) else 0],
-                    device=device,
-                    dtype=torch.int32,
-                )
+            if (args.p_step1 > 0.0 or args.p_step3 > 0.0) and args.num_steps >= 2:
+                sampled = args.num_steps
+                if is_main:
+                    u_draw = float(torch.rand(1).item())
+                    if u_draw < args.p_step1:
+                        sampled = 1
+                    elif u_draw < (args.p_step1 + args.p_step3):
+                        sampled = 3
+                step_tensor = torch.tensor([sampled], device=device, dtype=torch.int32)
                 if world_size > 1:
-                    dist.broadcast(flag, src=0)
-                if int(flag.item()) == 1:
-                    step_k = 3
+                    dist.broadcast(step_tensor, src=0)
+                step_k = int(step_tensor.item())
             raw_model.set_loop_steps(step_k)
 
             # Optional Dynamic Batch Vocabulary (eliminates false-negative synonym suppression & scales to 50K+ classes)
+            active_ids: torch.Tensor | None = None
             if args.dynamic_vocab > 0 and args.dynamic_vocab < nc:
                 pos_cls = batch["cls"].view(-1).long()
                 pos_cls = pos_cls[(pos_cls >= 0) & (pos_cls < nc)].unique()
                 n_neg = max(0, int(args.dynamic_vocab) - int(pos_cls.numel()))
                 if n_neg > 0:
-                    neg_cand = torch.randint(0, nc, (n_neg * 2 + 16,), dtype=torch.long)
-                    if pos_cls.numel() > 0:
-                        neg_cand = neg_cand[~torch.isin(neg_cand, pos_cls)]
-                    neg_cls = neg_cand.unique()[:n_neg]
-                    active_ids = torch.cat([pos_cls, neg_cls]).unique().sort().values
+                    neg_parts: list[torch.Tensor] = []
+                    n_rem = n_neg
+                    if hard_neg_table is not None and pos_cls.numel() > 0:
+                        n_hard = min(n_rem, max(1, int(round(n_neg * args.hard_neg_ratio))))
+                        hn_pool = hard_neg_table[pos_cls.cpu()].reshape(-1).long()
+                        hn_pool = hn_pool[~torch.isin(hn_pool, pos_cls)]
+                        if hn_pool.numel() > 0:
+                            perm = torch.randperm(hn_pool.numel())
+                            neg_hard = hn_pool[perm].unique()[:n_hard]
+                            neg_parts.append(neg_hard)
+                            n_rem = max(0, n_rem - int(neg_hard.numel()))
+
+                    core_k = int(args.dynamic_vocab_core)
+                    if n_rem > 0 and 0 < core_k < nc:
+                        # Stratified sampling: 50% core [0, core_k) (e.g. O365) + 50% tail [core_k, nc) (GoldG)
+                        n_core = min(n_rem // 2, core_k)
+                        n_tail = n_rem - n_core
+                        core_pool = torch.randperm(core_k, dtype=torch.long)
+                        if pos_cls.numel() > 0:
+                            core_pool = core_pool[~torch.isin(core_pool, pos_cls)]
+                        neg_parts.append(core_pool[:n_core])
+                        tail_cand = torch.randint(core_k, nc, (n_tail * 2 + 16,), dtype=torch.long)
+                        if pos_cls.numel() > 0:
+                            tail_cand = tail_cand[~torch.isin(tail_cand, pos_cls)]
+                        neg_parts.append(tail_cand.unique()[:n_tail])
+                    elif n_rem > 0:
+                        neg_cand = torch.randint(0, nc, (n_rem * 2 + 16,), dtype=torch.long)
+                        if pos_cls.numel() > 0:
+                            neg_cand = neg_cand[~torch.isin(neg_cand, pos_cls)]
+                        neg_parts.append(neg_cand.unique()[:n_rem])
+                    active_ids = torch.cat([pos_cls] + neg_parts).unique().sort().values
                 else:
                     active_ids = pos_cls.sort().values
                 if active_ids.numel() == 0:
@@ -454,17 +746,143 @@ def main() -> None:
                 raw_model.model[-1].set_active_classes(None)
                 batch.pop("active_class_ids", None)
 
+            if args.ema_slow_teacher and ema is not None:
+                batch["ema_k3"] = _compute_ema_k3_teacher(
+                    ema_model=ema.ema,
+                    imgs=batch["img"],
+                    active_ids=active_ids,
+                    amp_dtype=amp_dtype,
+                    use_amp=use_amp,
+                )
+            else:
+                batch.pop("ema_k3", None)
+
+            # Optional Hyperspherical Text Prototype Jitter (prevents 45K phrase memorization)
+            saved_protos: torch.Tensor | None = None
+            head_ref = raw_model.model[-1]
+            if args.text_jitter > 0.0 and getattr(head_ref, "text_prototypes", None) is not None:
+                with torch.no_grad():
+                    if active_ids is not None:
+                        dev_ids = active_ids.to(device)
+                        saved_protos = head_ref.text_prototypes[dev_ids].clone()
+                        jittered = torch.nn.functional.normalize(
+                            saved_protos.float() + torch.randn_like(saved_protos.float()) * float(args.text_jitter),
+                            dim=-1,
+                        ).to(dtype=saved_protos.dtype)
+                        head_ref.text_prototypes[dev_ids] = jittered
+                    else:
+                        saved_protos = head_ref.text_prototypes.clone()
+                        head_ref.text_prototypes.copy_(
+                            torch.nn.functional.normalize(
+                                saved_protos.float() + torch.randn_like(saved_protos.float()) * float(args.text_jitter),
+                                dim=-1,
+                            ).to(dtype=saved_protos.dtype)
+                        )
+
             with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
                 preds = ddp_model(batch["img"])
                 loss, loss_items = raw_model.criterion(preds, batch)
+                if args.backbone_molora:
+                    from ultralytics.nn.modules.routing_protocol import collect_aux_loss
+
+                    molora_aux = collect_aux_loss(raw_model, device=device, include_kinds=("molora",))
+                    if molora_aux is not None and molora_aux.requires_grad:
+                        loss = loss + molora_aux * float(batch["img"].shape[0])
+                if family_teacher is not None and args.teacher_distill_weight > 0.0:
+                    from ultralytics.nn.modules.head_open import compute_free_energy
+
+                    t_head = family_teacher.model[-1]
+                    s_head = raw_model.model[-1]
+                    t_head.set_active_classes(active_ids.to(device) if active_ids is not None else None)
+                    with torch.no_grad():
+                        t_out = family_teacher(batch["img"])
+                        t_obj = t_out["obj_last"].float()  # [B, N]
+                        t_emb = t_out["emb_last"].float()
+                        if t_head.text_proj is not None and t_emb.shape[-1] != t_head.text_dim:
+                            t_emb = torch.nn.functional.normalize(
+                                t_head.text_proj(t_emb.to(t_head.text_proj.weight.dtype)).float(), dim=-1
+                            )
+                        t_sim = t_out["sim_last"].float()  # [B, N, M]
+                        t_dE = t_out["delta_E"].float()  # [B, N] = E_1 - E_K
+                        t_drift = t_out["drift"].float()  # [B, N] = 1 - cos(V_K, V_1)
+                    t_head.set_active_classes(None)
+
+                    s_first = preds["steps"][0]
+                    s_last = preds["steps"][-1]
+                    s_obj = s_last["obj"].float()
+                    s_emb = s_last["emb"].float()
+                    if s_head.text_proj is not None and s_emb.shape[-1] != s_head.text_dim:
+                        s_emb = torch.nn.functional.normalize(
+                            s_head.text_proj(s_emb.to(s_head.text_proj.weight.dtype)).float(), dim=-1
+                        )
+                    s_sim = s_last["sim"].float()
+
+                    # Recurrent Dynamics Distillation (RDD): align BOTH static endpoint AND step-wise (Delta E, Drift) dynamics
+                    fg_t = t_obj > 0.25
+                    if fg_t.any():
+                        w_t = t_obj[fg_t]
+                        w_sum = w_t.sum().clamp_min(1.0)
+                        l_emb_kd = ((1.0 - (s_emb[fg_t] * t_emb[fg_t]).sum(dim=-1).clamp(-1.0, 1.0)) * w_t).sum() / w_sum
+                        t_kd = 2.0
+                        l_kl_kd = (
+                            (
+                                torch.nn.functional.kl_div(
+                                    torch.nn.functional.log_softmax(s_sim[fg_t] / t_kd, dim=-1),
+                                    torch.nn.functional.softmax(t_sim[fg_t] / t_kd, dim=-1),
+                                    reduction="none",
+                                ).sum(dim=-1)
+                                * w_t
+                            ).sum()
+                            / w_sum
+                            * (t_kd * t_kd)
+                        )
+                        if len(preds["steps"]) >= 2:
+                            s_tau = preds["tau"]
+                            s_e1 = compute_free_energy(s_first.get("cos_logits", s_first["sim"]), s_tau)
+                            s_ek = compute_free_energy(s_last.get("cos_logits", s_last["sim"]), s_tau)
+                            s_dE = s_e1 - s_ek
+                            # Per-image Z-score standardization makes energy dynamics scale-invariant across tiers
+                            s_dE_z = (s_dE - s_dE.mean(dim=-1, keepdim=True)) / s_dE.std(dim=-1, keepdim=True).clamp_min(1e-4)
+                            t_dE_z = (t_dE - t_dE.mean(dim=-1, keepdim=True)) / t_dE.std(dim=-1, keepdim=True).clamp_min(1e-4)
+                            l_dE_kd = (
+                                torch.nn.functional.smooth_l1_loss(s_dE_z[fg_t], t_dE_z[fg_t], reduction="none") * w_t
+                            ).sum() / w_sum
+                            s_drift = 1.0 - (s_last["emb"].float() * s_first["emb"].float()).sum(dim=-1).clamp(-1.0, 1.0)
+                            l_drift_kd = (
+                                torch.nn.functional.smooth_l1_loss(s_drift[fg_t], t_drift[fg_t], reduction="none") * w_t
+                            ).sum() / w_sum
+                            l_dyn_kd = 0.25 * (l_dE_kd + l_drift_kd)
+                        else:
+                            l_dyn_kd = s_emb.sum() * 0.0
+                    else:
+                        l_emb_kd = s_emb.sum() * 0.0
+                        l_kl_kd = s_sim.sum() * 0.0
+                        l_dyn_kd = s_emb.sum() * 0.0
+                    l_obj_kd = torch.nn.functional.mse_loss(s_obj, t_obj)
+                    bs_cur = float(batch["img"].shape[0])
+                    loss = (
+                        loss
+                        + float(args.teacher_distill_weight)
+                        * (l_emb_kd + 0.5 * l_kl_kd + l_obj_kd + l_dyn_kd)
+                        * bs_cur
+                    )
 
             raw_model.model[-1].set_active_classes(None)
+            batch.pop("ema_k3", None)
 
             scaler.scale(loss).backward()
+            if saved_protos is not None and getattr(head_ref, "text_prototypes", None) is not None:
+                with torch.no_grad():
+                    if active_ids is not None:
+                        head_ref.text_prototypes[active_ids.to(device)] = saved_protos
+                    else:
+                        head_ref.text_prototypes.copy_(saved_protos)
             scaler.unscale_(optimizer)
             torch.nn.utils.clip_grad_norm_(ddp_model.parameters(), max_norm=10.0)
             scaler.step(optimizer)
             scaler.update()
+            if args.tau_max > 0.0 and hasattr(raw_model.model[-1], "logit_scale"):
+                raw_model.model[-1].logit_scale.data.clamp_(max=math.log(float(args.tau_max)))
             if ema is not None:
                 ema.update(raw_model)
 

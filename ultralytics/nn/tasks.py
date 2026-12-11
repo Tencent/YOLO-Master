@@ -766,8 +766,30 @@ class LoopDetectionModel(DetectionModel):
             offset += n_l
         return fb_maps
 
+    def _build_sem_feedback_maps(
+        self,
+        sem_obj: dict[str, torch.Tensor],
+        feats: list[torch.Tensor],
+        protos: torch.Tensor,
+        tau: torch.Tensor | float = 16.0,
+        text_proj: nn.Module | None = None,
+        top_k: int = 4,
+    ) -> list[torch.Tensor]:
+        """Delegate V3-SemFB low-rank folded + manifold-gated semantic residual construction to ``SharedLoopBlock``."""
+        loop_block = self.get_loop_block()
+        if loop_block is None or not hasattr(loop_block, "build_sem_feedback_maps"):
+            raise RuntimeError("LoopDetectionModel does not contain a V3-SemFB SharedLoopBlock.")
+        return loop_block.build_sem_feedback_maps(
+            sem_obj=sem_obj,
+            feats=feats,
+            protos=protos,
+            tau=tau,
+            text_proj=text_proj,
+            top_k=top_k,
+        )
+
     def _predict_once(self, x, profile=False, visualize=False, embed=None):
-        """Run forward pass, using closed-loop predictive-coding feedback when enabled on V2."""
+        """Run forward pass, using closed-loop predictive-coding feedback when enabled on V2/V3."""
         loop_block = self.get_loop_block()
         head = self.model[-1]
         if (
@@ -780,6 +802,7 @@ class LoopDetectionModel(DetectionModel):
         ):
             return super()._predict_once(x, profile=profile, visualize=visualize, embed=embed)
 
+        use_sem_fb = getattr(loop_block, "fb_sem_convs", None) is not None
         y: list = []
         for m in self.model:
             if m is loop_block:
@@ -789,14 +812,31 @@ class LoopDetectionModel(DetectionModel):
                 step_pyramids: list[list[torch.Tensor]] = []
                 precomputed_sem_obj: list[dict[str, torch.Tensor] | None] = []
                 fb_maps: list[torch.Tensor] | None = None
+                sem_fb_maps: list[torch.Tensor] | None = None
                 k_steps = int(loop_block.num_steps)
                 for step in range(k_steps):
-                    h_curr = loop_block.forward_step(h_curr, f0, step=step, feedback=fb_maps)
+                    h_curr = loop_block.forward_step(h_curr, f0, step=step, feedback=fb_maps, sem_feedback=sem_fb_maps)
                     step_pyramids.append(h_curr)
                     if step < k_steps - 1:
                         sem_obj_t = head.forward_sem_obj(h_curr)
                         precomputed_sem_obj.append(sem_obj_t)
-                        fb_maps = self._build_feedback_maps(sem_obj_t, h_curr, head.tau)
+                        cal_tau = getattr(head, "_calibrated_eff_tau", None)
+                        eff_tau = cal_tau if cal_tau is not None else head.tau
+                        fb_maps = self._build_feedback_maps(sem_obj_t, h_curr, eff_tau)
+                        if use_sem_fb:
+                            cal_w = getattr(head, "_calibrated_proto_weight", None)
+                            fb_protos = (
+                                torch.nn.functional.normalize(cal_w.float(), dim=-1)
+                                if (cal_w is not None and not head.training)
+                                else head.get_normalized_prototypes()
+                            )
+                            sem_fb_maps = loop_block.build_sem_feedback_maps(
+                                sem_obj=sem_obj_t,
+                                feats=h_curr,
+                                protos=fb_protos,
+                                tau=eff_tau,
+                                text_proj=head.text_proj,
+                            )
                     else:
                         precomputed_sem_obj.append(None)
                 x = {"steps": step_pyramids, "f0": f0, "precomputed_sem_obj": precomputed_sem_obj}

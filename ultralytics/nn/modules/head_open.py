@@ -163,6 +163,7 @@ class OpenCodaHead(nn.Module):
         mode: str = "visual",
         text_dim: int = 0,
         use_reprta: bool = False,
+        use_box_shortcut: bool = False,
         ch: tuple[int, ...] | list[int] = (192, 192, 192),
     ) -> None:
         """Initialize OpenCodaHead with structurally decoupled Box, Obj, and Sem branches."""
@@ -174,13 +175,19 @@ class OpenCodaHead(nn.Module):
             ch = text_dim
             text_dim = 0
             use_reprta = False
+            use_box_shortcut = False
         elif isinstance(use_reprta, (list, tuple)):
             ch = use_reprta
             use_reprta = False
+            use_box_shortcut = False
+        elif isinstance(use_box_shortcut, (list, tuple)):
+            ch = use_box_shortcut
+            use_box_shortcut = False
         self.nc = int(nc)
         self.embed_dim = int(embed_dim)
         self.text_dim = int(text_dim) if int(text_dim) > 0 else self.embed_dim
         self.use_reprta = bool(use_reprta)
+        self.use_box_shortcut = bool(use_box_shortcut)
         self.reg_max = int(reg_max)
         self.mode = mode
         self.nl = len(ch)
@@ -201,6 +208,13 @@ class OpenCodaHead(nn.Module):
             for x in ch
         )
         self.dfl = DFL(self.reg_max) if self.reg_max > 1 else nn.Identity()
+        # Optional zero-init Anchor-Shortcut readout gate: H_box = H^(K) + alpha_geo * F_0 (100% weight-compatible)
+        if self.use_box_shortcut:
+            self.alpha_geo: nn.ParameterList | None = nn.ParameterList(
+                nn.Parameter(torch.zeros(1, int(x), 1, 1)) for x in ch
+            )
+        else:
+            self.alpha_geo = None
 
         # 2. Agnostic Objectness branch: physically decoupled from cv_sem to avoid known-class bias.
         self.cv_obj_feat = nn.ModuleList(
@@ -308,6 +322,38 @@ class OpenCodaHead(nn.Module):
         else:
             self.register_buffer("prototypes", normed)
         self.mode = "text"
+        self.clear_calibrated_prototypes()
+
+    @torch.no_grad()
+    def set_calibrated_prototypes(
+        self,
+        scaled_prototypes: torch.Tensor,
+        cls_bias: torch.Tensor | float,
+        eff_tau: float | None = None,
+    ) -> None:
+        """Install pre-scaled Visual or folded Hybrid prototypes ``W_eff`` and bias ``b_eff`` (0 extra FLOPs).
+
+        Evaluates ``sim = <V_i, W_eff[c]> + b_eff[c]`` directly, folding per-modality temperatures
+        ``(tau_text, tau_vis)`` and biases ``(b_text, b_vis)`` offline into a single matrix multiply.
+        """
+        if scaled_prototypes.ndim != 2 or scaled_prototypes.shape[1] != self.text_dim:
+            raise ValueError(
+                f"Expected scaled_prototypes of shape [Nc, {self.text_dim}], got {tuple(scaled_prototypes.shape)}"
+            )
+        dev = self.prototypes.device
+        w_eff = scaled_prototypes.detach().float().to(device=dev)
+        b_eff = torch.as_tensor(cls_bias, dtype=torch.float32, device=dev)
+        self._calibrated_proto_weight: torch.Tensor | None = w_eff
+        self._calibrated_cls_bias: torch.Tensor | None = b_eff
+        self._calibrated_eff_tau: float | None = float(eff_tau) if eff_tau is not None else None
+        self.nc = int(w_eff.shape[0])
+        self.no = self.nc + self.reg_max * 4
+
+    def clear_calibrated_prototypes(self) -> None:
+        """Clear folded calibrated visual/hybrid prototype overrides and revert to standard ``tau * <V, W> + b``."""
+        self._calibrated_proto_weight = None
+        self._calibrated_cls_bias = None
+        self._calibrated_eff_tau = None
 
     def bias_init(self) -> None:
         """Initialize objectness and box biases for stable early convergence."""
@@ -323,11 +369,10 @@ class OpenCodaHead(nn.Module):
             feats (list[torch.Tensor]): Multi-scale features ``[P3, P4, P5]``.
 
         Returns:
-            (dict[str, torch.Tensor]): ``emb`` ``[B, N, D]``, ``sim`` ``[B, N, Nc]``,
-                ``obj_logits`` ``[B, N]``, ``obj`` ``[B, N]``, ``geo_feat`` ``[B, N, C_obj]``.
+            (dict[str, torch.Tensor]): ``emb`` ``[B, N, D]``, ``emb_match`` ``[B, N, text_dim]``,
+                ``sim`` ``[B, N, Nc]``, ``obj_logits`` ``[B, N]``, ``obj`` ``[B, N]``, ``geo_feat`` ``[B, N, C_obj]``.
         """
         bs = feats[0].shape[0]
-        w_norm = self.get_normalized_prototypes()
         tau = self.tau
 
         embs, obj_logits_list, geo_feats = [], [], []
@@ -344,16 +389,30 @@ class OpenCodaHead(nn.Module):
         emb = torch.cat(embs, dim=1)  # [B, N, D]
         geo_feat = torch.cat(geo_feats, dim=1)  # [B, N, C_obj]
         obj_logits = torch.cat(obj_logits_list, dim=1)  # [B, N]
-        emb_match = (
-            F.normalize(self.text_proj(emb).float(), dim=-1) if self.text_proj is not None else emb.float()
-        )
-        cos_logits = torch.matmul(emb_match, w_norm.float().t()) * tau.float()
-        sim = (cos_logits + self.cls_bias.float()).to(dtype=emb.dtype)
+        if self.text_proj is not None:
+            proj_raw = self.text_proj(emb).float()
+            emb_proj_norm = proj_raw.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+            emb_match = proj_raw / emb_proj_norm
+        else:
+            emb_match = emb.float()
+            emb_proj_norm = torch.ones(*emb.shape[:-1], 1, device=emb.device, dtype=torch.float32)
+
+        cal_w = getattr(self, "_calibrated_proto_weight", None)
+        cal_b = getattr(self, "_calibrated_cls_bias", None)
+        if cal_w is not None and cal_b is not None and not self.training:
+            cos_logits = torch.matmul(emb_match, cal_w.float().t())
+            sim = (cos_logits + cal_b.float()).to(dtype=emb.dtype)
+        else:
+            w_norm = self.get_normalized_prototypes()
+            cos_logits = torch.matmul(emb_match, w_norm.float().t()) * tau.float()
+            sim = (cos_logits + self.cls_bias.float()).to(dtype=emb.dtype)
         cos_logits = cos_logits.to(dtype=emb.dtype)
         obj = torch.sigmoid(obj_logits.float()).to(dtype=emb.dtype)
 
         return {
             "emb": emb,
+            "emb_match": emb_match.to(dtype=emb.dtype),
+            "emb_proj_norm": emb_proj_norm.to(dtype=emb.dtype),
             "sim": sim,
             "cos_logits": cos_logits,
             "obj_logits": obj_logits,
@@ -362,10 +421,20 @@ class OpenCodaHead(nn.Module):
             "batch_size": bs,
         }
 
-    def forward_box(self, feats: list[torch.Tensor]) -> dict[str, torch.Tensor]:
-        """Run ONLY the DFL Box branch on a feature pyramid."""
+    def forward_box(
+        self,
+        feats: list[torch.Tensor],
+        f0: list[torch.Tensor] | None = None,
+    ) -> dict[str, torch.Tensor]:
+        """Run ONLY the DFL Box branch on a feature pyramid (with optional zero-init Anchor-Shortcut)."""
         bs = feats[0].shape[0]
-        box_dist = torch.cat([self.cv_box[i](feats[i]).view(bs, 4 * self.reg_max, -1) for i in range(self.nl)], dim=2)
+        if self.alpha_geo is not None and f0 is not None:
+            box_in = [
+                f + a.to(dtype=f.dtype) * f_anc.to(dtype=f.dtype) for f, a, f_anc in zip(feats, self.alpha_geo, f0)
+            ]
+        else:
+            box_in = feats
+        box_dist = torch.cat([self.cv_box[i](box_in[i]).view(bs, 4 * self.reg_max, -1) for i in range(self.nl)], dim=2)
         return {"box_dist": box_dist}
 
     def decode_boxes(self, box_dist: torch.Tensor, feats: list[torch.Tensor]) -> torch.Tensor:
@@ -402,15 +471,20 @@ class OpenCodaHead(nn.Module):
             for t_idx, feats in enumerate(step_pyramids):
                 sem_obj = (
                     precomputed_sem_obj[t_idx]
-                    if (precomputed_sem_obj is not None and t_idx < len(precomputed_sem_obj) and precomputed_sem_obj[t_idx] is not None)
+                    if (
+                        precomputed_sem_obj is not None
+                        and t_idx < len(precomputed_sem_obj)
+                        and precomputed_sem_obj[t_idx] is not None
+                    )
                     else self.forward_sem_obj(feats)
                 )
-                box = self.forward_box(feats)
+                box = self.forward_box(feats, f0=f0)
                 steps_pred.append(
                     {
                         "feats": feats,
                         "box_dist": box["box_dist"],
                         "emb": sem_obj["emb"],
+                        "emb_match": sem_obj["emb_match"],
                         "sim": sem_obj["sim"],
                         "cos_logits": sem_obj["cos_logits"],
                         "obj_logits": sem_obj["obj_logits"],
@@ -435,16 +509,22 @@ class OpenCodaHead(nn.Module):
         )
         if k_steps == 1:
             last_sem_obj = first_sem_obj
-        elif precomputed_sem_obj is not None and len(precomputed_sem_obj) >= k_steps and precomputed_sem_obj[-1] is not None:
+        elif (
+            precomputed_sem_obj is not None
+            and len(precomputed_sem_obj) >= k_steps
+            and precomputed_sem_obj[-1] is not None
+        ):
             last_sem_obj = precomputed_sem_obj[-1]
         else:
             last_sem_obj = self.forward_sem_obj(last_feats)
-        last_box = self.forward_box(last_feats)
+        last_box = self.forward_box(last_feats, f0=f0)
         dbox = self.decode_boxes(last_box["box_dist"], last_feats)  # [B, 4, N]
 
         cls_probs = torch.sigmoid(last_sem_obj["sim"]).transpose(1, 2)  # [B, Nc, N]
         preds = torch.cat([dbox, cls_probs], dim=1)  # [B, 4 + Nc, N] standard Ultralytics layout
 
+        eff_tau = getattr(self, "_calibrated_eff_tau", None)
+        unc_tau = eff_tau if eff_tau is not None else self.tau
         unc = compute_loop_uncertainty(
             emb_first=first_sem_obj["emb"],
             sim_first=first_sem_obj["cos_logits"],
@@ -452,15 +532,19 @@ class OpenCodaHead(nn.Module):
             emb_last=last_sem_obj["emb"],
             sim_last=last_sem_obj["cos_logits"],
             obj_last=last_sem_obj["obj"],
-            tau=self.tau,
+            tau=unc_tau,
         )
 
         return {
             "preds": preds,
             "dbox": dbox,
             "feats": last_feats,
+            "first_feats": step_pyramids[0],
+            "f0": f0,
             "emb_first": first_sem_obj["emb"],
             "emb_last": last_sem_obj["emb"],
+            "emb_match_first": first_sem_obj["emb_match"],
+            "emb_match_last": last_sem_obj["emb_match"],
             "sim_first": first_sem_obj["sim"],
             "sim_last": last_sem_obj["sim"],
             "cos_logits_first": first_sem_obj["cos_logits"],

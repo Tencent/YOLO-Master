@@ -290,7 +290,20 @@ def main() -> None:
     parser.add_argument("--conf-thresh", type=float, default=0.001)
     parser.add_argument("--iou-thresh", type=float, default=0.65)
     parser.add_argument("--max-det", type=int, default=300)
+    parser.add_argument("--max-nms", type=int, default=10000, help="Pre-NMS top-K candidates (10000 balances speed & LVIS Fixed AP recall).")
     parser.add_argument("--score-mode", type=str, default="obj_cls", choices=["obj_cls", "cls", "obj_sqrt_cls"])
+    parser.add_argument(
+        "--eval-tau-scale",
+        type=float,
+        default=1.0,
+        help="Optional post-hoc logit temperature multiplier for zero-training calibration (e.g. 0.85).",
+    )
+    parser.add_argument(
+        "--eval-bias-shift",
+        type=float,
+        default=0.0,
+        help="Optional post-hoc logit bias shift for zero-training calibration (e.g. +0.5).",
+    )
     parser.add_argument("--no-ema", action="store_true")
     parser.add_argument(
         "--lvis-minival",
@@ -303,6 +316,11 @@ def main() -> None:
         help="Use Fixed AP protocol (top-10,000 detections per category globally, default max_det=1000/img).",
     )
     parser.add_argument("--max-images", type=int, default=0, help="Optional subset limit for quick smoke checks.")
+    parser.add_argument("--backbone-molora", action="store_true", help="Wrap MobileCLIP2 backbone Stage 3-4 with MoLoRA before loading checkpoint.")
+    parser.add_argument("--molora-rank", type=int, default=8)
+    parser.add_argument("--molora-experts", type=int, default=4)
+    parser.add_argument("--molora-top-k", type=int, default=2)
+    parser.add_argument("--molora-router", type=str, default="linear", choices=["linear", "spatial", "hybrid"])
     parser.add_argument("--save-json", type=Path, default=None)
     args = parser.parse_args()
     if args.fixed_ap and args.max_det == 300:
@@ -322,8 +340,38 @@ def main() -> None:
     src_nc = int(sd[proto_keys[0]].shape[0]) if proto_keys else 365
 
     model = LoopDetectionModel(args.cfg, nc=src_nc, verbose=False).to(device)
-    model.load_state_dict(sd, strict=True)
+    if args.backbone_molora or any(".experts." in k or ".router." in k for k in sd if ".backbone." in k):
+        from ultralytics.nn.peft.molora import MoLoRAConfig, get_peft_molora_model
+
+        bb = model.model[0].backbone
+        target_names = [
+            n
+            for n, m in bb.named_modules()
+            if (
+                ("stages_2" in n or "stages_3" in n)
+                and any(tok in n for tok in (".mlp.fc1", ".mlp.fc2"))
+                and isinstance(m, torch.nn.Conv2d)
+                and m.groups == 1
+            )
+        ]
+        molora_cfg = MoLoRAConfig(
+            r=int(args.molora_rank),
+            alpha=float(args.molora_rank * 2),
+            num_experts=int(args.molora_experts),
+            top_k=min(int(args.molora_top_k), int(args.molora_experts)),
+            router_type=str(args.molora_router),
+            target_modules=target_names,
+            balance_loss_coef=0.01,
+        )
+        get_peft_molora_model(bb, molora_cfg)
+        model.to(device)
+    missing, unexpected = model.load_state_dict(sd, strict=False)
+    allowed_zero_init = (".fb_convs.", ".fb_sem_proj.", ".fb_sem_convs.", ".alpha_geo.", ".text_adapter")
+    bad_missing = [k for k in missing if not any(tag in k for tag in allowed_zero_init)]
+    if bad_missing or unexpected:
+        raise RuntimeError(f"State dict mismatch! missing={bad_missing[:10]}, unexpected={unexpected[:10]}")
     model.model[-1].set_text_prototypes(text_emb.to(device))
+    model.model[-1].fuse_text_adapter()
     model.set_loop_steps(args.num_steps)
     model.eval()
 
@@ -357,7 +405,10 @@ def main() -> None:
                 out = model(imgs)
 
             dbox_xyxy = xywh2xyxy(out["dbox"].float().transpose(1, 2))  # [B, N, 4]
-            cls_probs = torch.sigmoid(out["sim_last"].float())  # [B, N, Nc]
+            logits = out["sim_last"].float()
+            if args.eval_tau_scale != 1.0 or args.eval_bias_shift != 0.0:
+                logits = logits * float(args.eval_tau_scale) + float(args.eval_bias_shift)
+            cls_probs = torch.sigmoid(logits)  # [B, N, Nc]
             obj_k = out["obj_last"].float().unsqueeze(-1)  # [B, N, 1]
 
             if args.score_mode == "obj_cls":
@@ -376,9 +427,10 @@ def main() -> None:
                 sc_i = scores[i]  # [N, Nc]
                 bx_i = dbox_xyxy[i]  # [N, 4]
 
-                # Top-K multi-label selection before class-aware batched NMS (fast even for Nc=1203)
+                # Top-K multi-label selection before class-aware batched NMS (aligned with YOLOE/Ultralytics max_nms=30000)
                 flat = sc_i.reshape(-1)
-                k_pre = min(3000, flat.numel())
+                eff_max_det = max(int(args.max_det), 1000) if args.fixed_ap else int(args.max_det)
+                k_pre = min(max(int(args.max_nms), eff_max_det * 5), flat.numel())
                 top_vals, top_idx = torch.topk(flat, k=k_pre)
                 keep_mask = top_vals >= args.conf_thresh
                 if not keep_mask.any():
@@ -391,7 +443,7 @@ def main() -> None:
                 cand_boxes = bx_i[anc_idx]
 
                 keep = torchvision.ops.batched_nms(cand_boxes, top_vals, cls_idx, args.iou_thresh)
-                keep = keep[: args.max_det]
+                keep = keep[:eff_max_det]
 
                 final_boxes = cand_boxes[keep].cpu().numpy()
                 final_scores = top_vals[keep].cpu().numpy()
