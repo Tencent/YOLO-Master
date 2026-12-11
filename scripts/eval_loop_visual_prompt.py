@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import time
 from collections import defaultdict
 from pathlib import Path
@@ -178,9 +177,7 @@ def extract_visual_prototypes(
                 y1 = by * ratio + dh
                 x2 = (bx + bw) * ratio + dw
                 y2 = (by + bh) * ratio + dh
-                inside = (
-                    (centers[:, 0] >= x1) & (centers[:, 0] <= x2) & (centers[:, 1] >= y1) & (centers[:, 1] <= y2)
-                )
+                inside = (centers[:, 0] >= x1) & (centers[:, 0] <= x2) & (centers[:, 1] >= y1) & (centers[:, 1] <= y2)
                 any_box |= inside
                 scaled_boxes.append((cidx, x1, y1, x2, y2))
 
@@ -188,9 +185,7 @@ def extract_visual_prototypes(
             v_bg = emb_i[bg_mask].mean(dim=0) if bg_mask.any() else emb_i.mean(dim=0)
 
             for cidx, x1, y1, x2, y2 in scaled_boxes:
-                inside = (
-                    (centers[:, 0] >= x1) & (centers[:, 0] <= x2) & (centers[:, 1] >= y1) & (centers[:, 1] <= y2)
-                )
+                inside = (centers[:, 0] >= x1) & (centers[:, 0] <= x2) & (centers[:, 1] >= y1) & (centers[:, 1] <= y2)
                 if not inside.any():
                     # Fallback to nearest anchor center to box center
                     cx, cy = 0.5 * (x1 + x2), 0.5 * (y1 + y2)
@@ -342,8 +337,12 @@ def main() -> None:
     parser.add_argument("--cfg", type=str, required=True)
     parser.add_argument("--weights", type=Path, required=True)
     parser.add_argument("--text-prototypes", type=Path, required=True)
-    parser.add_argument("--support-json", type=Path, default=Path("/comp_robot/home/xu.lin/public_data/lvis/lvis_v1_train.json"))
-    parser.add_argument("--ann-json", type=Path, default=Path("/comp_robot/home/xu.lin/public_data/lvis/lvis_v1_val.json"))
+    parser.add_argument(
+        "--support-json", type=Path, default=Path("/comp_robot/home/xu.lin/public_data/lvis/lvis_v1_train.json")
+    )
+    parser.add_argument(
+        "--ann-json", type=Path, default=Path("/comp_robot/home/xu.lin/public_data/lvis/lvis_v1_val.json")
+    )
     parser.add_argument("--img-dir", type=Path, default=Path("/comp_robot/home/xu.lin/datasets/coco2017_unified"))
     parser.add_argument("--num-steps", type=int, default=2)
     parser.add_argument("--shots-per-cat", type=int, default=3)
@@ -354,7 +353,9 @@ def main() -> None:
     parser.add_argument("--calib-mode", type=str, default="none", choices=["none", "quantile"])
     parser.add_argument("--fusion-mode", type=str, default="calibrated_logit", choices=["calibrated_logit", "slerp"])
     parser.add_argument("--vis-prototypes", type=Path, default=None, help="Optional cached visual prototype .pt file.")
-    parser.add_argument("--save-vis-prototypes", type=Path, default=None, help="Optional path to save visual prototypes.")
+    parser.add_argument(
+        "--save-vis-prototypes", type=Path, default=None, help="Optional path to save visual prototypes."
+    )
     parser.add_argument("--prompt-modes", type=str, default="visual,hybrid", help="Comma-separated modes to evaluate.")
     parser.add_argument("--save-json", type=Path, default=None)
     parser.add_argument("--imgsz", type=int, default=640)
@@ -404,7 +405,9 @@ def main() -> None:
         )
         if args.save_vis_prototypes is not None:
             args.save_vis_prototypes.parent.mkdir(parents=True, exist_ok=True)
-            torch.save({"embeddings": vis_protos, "valid_mask": vis_valid, "cat_ids": cat_ids}, args.save_vis_prototypes)
+            torch.save(
+                {"embeddings": vis_protos, "valid_mask": vis_valid, "cat_ids": cat_ids}, args.save_vis_prototypes
+            )
 
     # 2. Build LVIS minival (4,809 val2017 images) dataloader
     val_data = json.loads(args.ann_json.read_text(encoding="utf-8"))

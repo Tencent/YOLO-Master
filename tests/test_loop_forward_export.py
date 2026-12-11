@@ -191,7 +191,9 @@ def test_metrics_open_sanity():
     assert res["auroc"] == pytest.approx(1.0)
     assert res["fpr95"] == pytest.approx(0.0)
 
-    preds = [{"known_boxes": np.array([[0, 0, 10, 10], [20, 20, 30, 30]]), "unknown_boxes": np.array([[50, 50, 60, 60]])}]
+    preds = [
+        {"known_boxes": np.array([[0, 0, 10, 10], [20, 20, 30, 30]]), "unknown_boxes": np.array([[50, 50, 60, 60]])}
+    ]
     gts = [{"known_boxes": np.array([[0, 0, 10, 10]]), "unknown_boxes": np.array([[20, 20, 30, 30], [50, 50, 60, 60]])}]
     owod = compute_owod_metrics(preds, gts, iou_thresh=0.5)
     assert owod["u_recall"] == pytest.approx(0.5)
@@ -359,7 +361,9 @@ def test_dynamic_batch_vocabulary_and_stal():
 def test_v3_semfb_hypothesis_residual_and_cssd():
     """Verify V3-SemFB Top-4 predictive-coding semantic residual feedback + CS-SD cross-step distillation."""
     pytest.importorskip("timm")
-    model = LoopDetectionModel("ultralytics/cfg/models/loop/yolo_master_loop_fastvit_v3_semfb.yaml", nc=80, verbose=False)
+    model = LoopDetectionModel(
+        "ultralytics/cfg/models/loop/yolo_master_loop_fastvit_v3_semfb.yaml", nc=80, verbose=False
+    )
     loop_block = model.get_loop_block()
     head = model.model[-1]
     assert loop_block is not None and loop_block.fb_sem_convs is not None
@@ -384,3 +388,362 @@ def test_v3_semfb_hypothesis_residual_and_cssd():
     with torch.no_grad():
         out = model(x)
         assert out["preds"].shape == (1, 84, 1344)
+
+
+def test_scheme5_zero_retrain_visual_and_hybrid_prompting():
+    """Verify Scheme 5 foreground-Gaussian pooling, background whitening, 2-scalar calibration & folded Hybrid Prompt."""
+    from ultralytics.utils.visual_prompt_loop import (
+        build_effective_prompt_bank,
+        calibrate_visual_prompt_scalars,
+        extract_visual_prototypes_from_pyramid,
+        slerp_hypersphere,
+    )
+
+    torch.manual_seed(7)
+    model = LoopDetectionModel("ultralytics/cfg/models/loop/yolo_master_loop_ov_s.yaml", nc=32, verbose=False).eval()
+    head = model.model[-1]
+    w_text = torch.nn.functional.normalize(torch.randn(32, 512), dim=-1)
+    head.set_text_prototypes(w_text)
+
+    x = torch.randn(2, 3, 256, 256)
+    with torch.no_grad():
+        out = model(x)
+    emb_match = out["emb_match_last"]
+    obj_last = out["obj_last"]
+    assert emb_match.shape == (2, 1344, 512)
+
+    ref_boxes = [
+        torch.tensor([[16.0, 16.0, 40.0, 40.0], [48.0, 48.0, 160.0, 160.0]]),
+        torch.tensor([[20.0, 20.0, 220.0, 220.0]]),
+    ]
+    protos_fg, confs_fg = extract_visual_prototypes_from_pyramid(
+        emb_match=emb_match,
+        obj_probs=obj_last,
+        pyramid_hw=[(32, 32), (16, 16), (8, 8)],
+        strides=[8.0, 16.0, 32.0],
+        ref_boxes_per_img=ref_boxes,
+        lambda_bg=0.5,
+        use_fg_prior=True,
+    )
+    assert protos_fg[0].shape == (2, 512)
+    assert protos_fg[1].shape == (1, 512)
+    assert torch.allclose(protos_fg[0].norm(dim=-1), torch.ones(2), atol=1e-5)
+    assert (confs_fg[0] > 0).all()
+
+    w_vis = torch.nn.functional.normalize(torch.randn(32, 512) + 0.6, dim=-1)
+    valid_mask = torch.ones(32, dtype=torch.bool)
+    valid_mask[-2:] = False
+
+    # Verify SLERP boundaries and valid_vis_mask fallback
+    assert torch.allclose(slerp_hypersphere(w_text, w_vis, alpha_vis=0.0, valid_vis_mask=valid_mask), w_text, atol=1e-5)
+    s_half = slerp_hypersphere(w_text, w_vis, alpha_vis=0.5, valid_vis_mask=valid_mask)
+    assert torch.allclose(s_half.norm(dim=-1), torch.ones(32), atol=1e-5)
+    assert torch.allclose(s_half[-2:], w_text[-2:], atol=1e-5)
+
+    cal = calibrate_visual_prompt_scalars(
+        v_samples=emb_match.reshape(-1, 512),
+        obj_samples=obj_last.reshape(-1),
+        w_text=w_text,
+        w_vis=w_vis,
+        tau_text=float(head.tau.item()),
+        b_text=float(head.cls_bias.item()),
+        valid_vis_mask=valid_mask,
+        pos_vis_cosines=torch.full((16,), 0.78),
+        neg_vis_cosines=torch.full((64,), 0.42),
+        mode="platt",
+    )
+    assert 1.0 <= cal["tau_vis"] <= 40.0
+    assert np.isfinite(cal["b_vis"])
+
+    # Verify offline-folded Hybrid Prompt GEMM matches explicit two-branch calibrated logit blend to < 1e-5
+    t_txt = float(head.tau.item())
+    b_txt = float(head.cls_bias.item())
+    alpha = 0.45
+    w_eff, b_eff, eff_tau = build_effective_prompt_bank(
+        w_text=w_text,
+        w_vis=w_vis,
+        tau_text=t_txt,
+        b_text=b_txt,
+        tau_vis=cal["tau_vis"],
+        b_vis=cal["b_vis"],
+        prompt_mode="hybrid",
+        fusion_mode="calibrated_logit",
+        alpha_vis=alpha,
+        valid_vis_mask=valid_mask,
+    )
+    head.set_calibrated_prototypes(w_eff, b_eff, eff_tau=eff_tau)
+    with torch.no_grad():
+        hyb_out = model(x)
+        z_txt = torch.matmul(emb_match.float(), w_text.t()) * t_txt + b_txt
+        z_vis = torch.matmul(emb_match.float(), w_vis.t()) * cal["tau_vis"] + cal["b_vis"]
+        z_ref = torch.where(valid_mask.view(1, 1, -1), (1.0 - alpha) * z_txt + alpha * z_vis, z_txt)
+    assert (hyb_out["sim_last"].float() - z_ref).abs().max().item() < 1e-4
+
+
+def test_scheme1_low_rank_v3_semfb_algebraic_equivalence_and_ood_gate():
+    """Verify OV-M 50e zero-init warm-start identity, 64-D algebraic equivalence M(r)==A(Br), and OOD gating."""
+    torch.manual_seed(11)
+    base_m = LoopDetectionModel("ultralytics/cfg/models/loop/yolo_master_loop_ov_m.yaml", nc=64, verbose=False).eval()
+    v3_m = LoopDetectionModel(
+        "ultralytics/cfg/models/loop/yolo_master_loop_ov_m_v3_semfb.yaml", nc=64, verbose=False
+    ).eval()
+
+    protos = torch.nn.functional.normalize(torch.randn(64, 512), dim=-1)
+    base_m.model[-1].set_text_prototypes(protos)
+    v3_m.model[-1].set_text_prototypes(protos)
+
+    # 1. Load OV-M V1 weights into OV-M V3-SemFB: epoch-0 predictions must be 100% identical (< 1e-6)
+    base_sd = base_m.state_dict()
+    cur_sd = v3_m.state_dict()
+    matched = {k: v for k, v in base_sd.items() if k in cur_sd and cur_sd[k].shape == v.shape}
+    v3_m.load_state_dict(matched, strict=False)
+    v3_m.model[-1].set_text_prototypes(protos)
+
+    x = torch.randn(1, 3, 256, 256)
+    with torch.no_grad():
+        y_base = base_m(x)["preds"]
+        y_v3_init = v3_m(x)["preds"]
+    assert (y_base - y_v3_init).abs().max().item() < 1e-6
+
+    # 2. Verify exact 64-D algebraic equivalence: B(alpha_par * V - W_hat_512) == alpha_par * (BV) - sum p_c (B w_c)
+    lb = v3_m.get_loop_block()
+    head = v3_m.model[-1]
+    assert lb is not None and lb.fb_sem_proj is not None and lb.fb_sem_convs is not None
+    with torch.no_grad():
+        h1 = [torch.randn(1, 256, 32, 32), torch.randn(1, 256, 16, 16), torch.randn(1, 256, 8, 8)]
+        sem_obj = head.forward_sem_obj(h1)
+        maps_folded = lb.build_sem_feedback_maps(
+            sem_obj=sem_obj,
+            feats=h1,
+            protos=head.get_normalized_prototypes(),
+            tau=head.tau,
+            text_proj=head.text_proj,
+            top_k=4,
+        )
+        # Reconstruct full 512-D tangent residual explicitly and project with B
+        v_512 = sem_obj["emb_match"].float()
+        w_512 = head.get_normalized_prototypes().float()
+        cos_l = sem_obj["cos_logits"].float()
+        top_v, top_i = torch.topk(cos_l, k=4, dim=-1)
+        top_p = torch.softmax(top_v, dim=-1)
+        w_hat_512 = (top_p.unsqueeze(-1) * w_512[top_i]).sum(dim=-2)
+        dot_vw = (v_512 * w_hat_512).sum(dim=-1, keepdim=True)
+        r_tan_512 = dot_vw * v_512 - w_hat_512
+
+        # Verify tangent orthogonality <V_i, r_perp_i> == 0 on S^511
+        assert (v_512 * r_tan_512).sum(dim=-1).abs().max().item() < 1e-5
+
+        e_cal = -torch.logsumexp(cos_l, dim=-1) / head.tau.float() + np.log(64.0 / 160.0) / float(head.tau.item())
+        gate = (sem_obj["obj"].float() * torch.sigmoid(lb.sem_fb_beta * (lb.sem_fb_m_out - e_cal))).unsqueeze(-1)
+        ref_64 = gate * lb.fb_sem_proj(r_tan_512)
+        got_64 = torch.cat([m[:, : lb.sem_fb_rank].flatten(2) for m in maps_folded], dim=2).transpose(1, 2)
+    assert (ref_64 - got_64).abs().max().item() < 1e-5
+
+    # 3. Verify gradient flow reaches BOTH fb_sem_convs (A_l) AND fb_sem_proj (B) once A_l is non-zero
+    v3_m.train()
+    with torch.no_grad():
+        for b in lb.fb_sem_convs:
+            b[-1].weight.normal_(0.0, 0.02)
+    crit = v3_m.init_criterion()
+    preds = v3_m(x)
+    loss, _ = crit(
+        preds,
+        {
+            "batch_idx": torch.tensor([0.0]),
+            "cls": torch.tensor([[3.0]]),
+            "bboxes": torch.tensor([[0.5, 0.5, 0.3, 0.3]]),
+        },
+    )
+    loss.backward()
+    assert lb.fb_sem_proj.weight.grad is not None and lb.fb_sem_proj.weight.grad.abs().sum().item() > 0.0
+    assert head.alpha_geo is not None and any(a.grad is not None for a in head.alpha_geo)
+
+
+def test_scheme3_safe_cssd_logit_kl_and_two_stage_missing_label_protection():
+    """Verify dynamics-safe Top-M Logit KL CS-SD, Stage-1 cls negative exemption, and Stage-2 pseudo-positives."""
+    torch.manual_seed(19)
+    model = LoopDetectionModel("ultralytics/cfg/models/loop/yolo_master_loop_ov_s.yaml", nc=40, verbose=False)
+    model.model[-1].set_text_prototypes(torch.randn(40, 512))
+    x = torch.randn(1, 3, 256, 256)
+    model.train()
+    preds = model(x)
+
+    # Inject synthetic high-confidence slow-thinking EMA teacher signal on unmatched anchor 100
+    n_anc = preds["steps"][-1]["sim"].shape[1]
+    ema_obj = torch.full((1, n_anc), 0.02)
+    ema_obj[0, 100] = 0.88
+    ema_sim = torch.full((1, n_anc, 40), -5.0)
+    ema_sim[0, 100, 12] = 4.0  # sigmoid(4.0) ~= 0.982 > dynamic class quantile threshold
+    ema_k3 = {
+        "obj": ema_obj,
+        "sim": ema_sim,
+        "drift": torch.full((1, n_anc), 0.05),
+        "delta_E": torch.full((1, n_anc), 0.20),
+        "box_iou_1_k": torch.full((1, n_anc), 0.92),
+    }
+
+    batch = {
+        "batch_idx": torch.tensor([0.0]),
+        "cls": torch.tensor([[2.0]]),
+        "bboxes": torch.tensor([[0.8, 0.8, 0.15, 0.15]]),
+        "ema_k3": ema_k3,
+    }
+
+    crit = model.init_criterion()
+    crit.lambda_distill = 0.25
+    crit.distill_mode = "logit_kl"
+    crit.distill_temp = 2.0
+    crit.cls_neg_exempt = True
+    crit.pseudo_pos_enabled = True
+
+    # Early epoch (0.40 < 0.80): Stage-1 exemption active, Stage-2 promotion gated off
+    crit.set_epoch_progress(4, 10)
+    loss_early, _ = crit(preds, batch)
+    assert torch.isfinite(loss_early)
+    assert crit.last_diagnostics["cls_exempt_count"] >= 1.0
+    assert crit.last_diagnostics["pseudo_pos_count"] == 0.0
+
+    # Final 20% epoch (0.85 >= 0.80): Stage-2 dynamic-quantile promotion activates cleanly
+    crit.set_epoch_progress(9, 10)
+    loss_late, _ = crit(preds, batch)
+    assert torch.isfinite(loss_late)
+    assert crit.last_diagnostics["pseudo_pos_count"] >= 1.0
+    loss_late.backward()
+
+
+def test_scheme2_tile_sparse_stage2_and_v3_dual_engine_export(tmp_path):
+    """Verify V3-SemFB dual-engine equivalence AND static Tile-SparseLoop full-tile equivalence + ONNX export."""
+    torch.manual_seed(23)
+    model = LoopDetectionModel(
+        "ultralytics/cfg/models/loop/yolo_master_loop_ov_m_v3_semfb.yaml", nc=32, verbose=False
+    ).eval()
+    lb = model.get_loop_block()
+    head = model.model[-1]
+    head.set_text_prototypes(torch.randn(32, 512))
+    assert lb is not None and lb.fb_convs is not None and lb.fb_sem_convs is not None and head.alpha_geo is not None
+
+    # Activate non-zero V2 feedback, V3-SemFB 64-D readout, RepRTA, and Anchor-Shortcut weights
+    with torch.no_grad():
+        for c in lb.fb_convs:
+            c.weight.normal_(0.0, 0.05)
+        for b in lb.fb_sem_convs:
+            b[-1].weight.normal_(0.0, 0.05)
+        for a in head.alpha_geo:
+            a.fill_(0.15)
+        if head.text_adapter is not None:
+            head.text_adapter[-1].weight.normal_(0.0, 0.02)
+
+    exporter = LoopDualEngineExporter(model, imgsz=256)
+    diffs = exporter.verify_equivalence(device="cpu", atol=2e-4)
+    assert diffs["preds_max_diff"] < 2e-4, f"V3-SemFB dual-engine preds diff={diffs['preds_max_diff']:.2e}"
+    assert diffs["u_unk_max_diff"] < 1e-5
+    assert diffs["u_fn_max_diff"] < 1e-5
+    assert diffs["risk_max_diff"] < 1e-5
+
+    # Full-tile (k_tiles = 16/16 at 256x256, coda_halo=2) Tile-SparseLoop must match dense Stage 2 to < 1e-4
+    s1, _, s2_dense = exporter.build_wrappers()
+    s2_full_tile = exporter.build_tile_sparse_stage2(tile_size=8, k_tiles=16, coda_halo=2)
+    x = torch.randn(1, 3, 256, 256)
+    with torch.no_grad():
+        s1_out = s1(x)
+        out_dense = s2_dense(*s1_out[:9])
+        out_tile_full = s2_full_tile(*s1_out[:9])
+    assert (out_dense[0][:, :4] - out_tile_full[0][:, :4]).abs().max().item() < 2e-4
+    assert (out_dense[0][:, 4:] - out_tile_full[0][:, 4:]).abs().max().item() < 1e-6
+
+    # 25% sparse tiles (k_tiles = 4/16 at 256x256 -> static [B*4, C, 10, 10]) forward & ONNX export
+    s2_sparse = exporter.build_tile_sparse_stage2(tile_size=8, k_tiles=4, coda_halo=1)
+    with torch.no_grad():
+        out_sparse = s2_sparse(*s1_out[:9])
+    assert out_sparse[0].shape == out_dense[0].shape
+    assert torch.isfinite(out_sparse[0]).all()
+    assert torch.isfinite(out_sparse[5]).all()
+
+    import importlib.util
+
+    if importlib.util.find_spec("onnx") is not None:
+        onnx_paths = exporter.export_tile_sparse_onnx(tmp_path, tile_size=8, k_tiles=4, coda_halo=1)
+        assert onnx_paths["stage2_tile_sparse"].exists()
+        assert onnx_paths["stage2_tile_sparse"].stat().st_size > 0
+
+
+def test_eval_loop_visual_prompt_pipeline_end_to_end(tmp_path):
+    """Verify extract_visual_prototypes & evaluate_prompt_mode in scripts/eval_loop_visual_prompt.py."""
+    import json
+
+    import cv2
+    from torch.utils.data import DataLoader
+
+    from scripts.eval_loop_visual_prompt import (
+        _collate,
+        _ImageListDataset,
+        evaluate_prompt_mode,
+        extract_visual_prototypes,
+    )
+
+    img_dir = tmp_path / "images"
+    img_dir.mkdir()
+    for iid in (1, 2):
+        dummy = np.full((120, 160, 3), 128, dtype=np.uint8)
+        cv2.rectangle(dummy, (30, 25), (100, 95), (20, 220, 40), -1)
+        cv2.imwrite(str(img_dir / f"{iid:012d}.jpg"), dummy)
+
+    ref_json = tmp_path / "lvis_mini_train.json"
+    ref_payload = {
+        "images": [
+            {"id": 1, "file_name": "000000000001.jpg", "width": 160, "height": 120, "neg_category_ids": [20, 30]},
+            {"id": 2, "file_name": "000000000002.jpg", "width": 160, "height": 120, "neg_category_ids": [10, 30]},
+        ],
+        "categories": [
+            {"id": 10, "name": "cat_a", "frequency": "r"},
+            {"id": 20, "name": "cat_b", "frequency": "f"},
+            {"id": 30, "name": "cat_unseen", "frequency": "r"},
+        ],
+        "annotations": [
+            {"id": 1, "image_id": 1, "category_id": 10, "bbox": [30, 25, 70, 70], "iscrowd": 0},
+            {"id": 2, "image_id": 2, "category_id": 20, "bbox": [25, 20, 80, 75], "iscrowd": 0},
+        ],
+    }
+    ref_json.write_text(json.dumps(ref_payload), encoding="utf-8")
+
+    model = LoopDetectionModel("ultralytics/cfg/models/loop/yolo_master_loop_ov_s.yaml", nc=3, verbose=False).eval()
+    t_protos = torch.nn.functional.normalize(torch.randn(3, 512), dim=-1)
+    model.model[-1].set_text_prototypes(t_protos)
+    vis_protos, valid_mask = extract_visual_prototypes(
+        model=model,
+        support_json=ref_json,
+        img_dir=img_dir,
+        cat_ids=[10, 20, 30],
+        shots_per_cat=2,
+        lambda_bg=0.3,
+        imgsz=256,
+        batch_size=2,
+        workers=0,
+        device=torch.device("cpu"),
+    )
+    assert vis_protos.shape == (3, 512)
+    assert valid_mask.tolist() == [True, True, False]
+    assert torch.allclose(vis_protos[:2].norm(dim=-1), torch.ones(2), atol=1e-5)
+
+    val_ds = _ImageListDataset(ref_payload["images"], img_dir, imgsz=256)
+    val_loader = DataLoader(val_ds, batch_size=2, shuffle=False, num_workers=0, collate_fn=_collate)
+    for f_mode in ("calibrated_logit", "slerp"):
+        res_hyb = evaluate_prompt_mode(
+            model=model,
+            loader=val_loader,
+            text_protos=t_protos,
+            vis_protos=vis_protos,
+            vis_valid=valid_mask,
+            cat_ids=[10, 20, 30],
+            ann_data=ref_payload,
+            mode="hybrid",
+            tau_vis=10.0,
+            bias_vis=-5.5,
+            alpha_hybrid=0.75,
+            conf_thresh=0.001,
+            iou_thresh=0.65,
+            max_det=100,
+            device=torch.device("cpu"),
+            fusion_mode=f_mode,
+        )
+        assert "AP" in res_hyb and np.isfinite(res_hyb["AP"])

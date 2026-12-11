@@ -766,44 +766,27 @@ class LoopDetectionModel(DetectionModel):
             offset += n_l
         return fb_maps
 
-    @staticmethod
     def _build_sem_feedback_maps(
+        self,
         sem_obj: dict[str, torch.Tensor],
         feats: list[torch.Tensor],
         protos: torch.Tensor,
+        tau: torch.Tensor | float = 16.0,
         text_proj: nn.Module | None = None,
         top_k: int = 4,
     ) -> list[torch.Tensor]:
-        """Compute V3-SemFB predictive-coding alignment residual ``sg(V^(t-1) - W_hat^(t-1))`` per scale.
-
-        Uses Top-K softmax probability over ``cos_logits`` to reconstruct the expected text prototype
-        ``W_hat^(t-1)`` without O(N*Nc*D) memory blowup, invariant to vocabulary size ``Nc``.
-        """
-        v_prev = sem_obj["emb"].detach()  # [B, N, embed_dim]
-        if text_proj is not None and v_prev.shape[-1] != protos.shape[-1]:
-            with torch.no_grad():
-                v_prev = torch.nn.functional.normalize(text_proj(v_prev).float(), dim=-1)
-        else:
-            v_prev = v_prev.float()
-        cos_logits = sem_obj["cos_logits"].detach().float()  # [B, N, Nc]
-        w_norm = protos.detach().float()  # [Nc, D]
-        k = min(int(top_k), cos_logits.shape[-1])
-        top_vals, top_idx = torch.topk(cos_logits, k=k, dim=-1)  # [B, N, k]
-        top_probs = torch.softmax(top_vals, dim=-1)  # [B, N, k]
-        # Gather [B, N, k, D] and contract over k -> W_hat [B, N, D]
-        w_sel = w_norm[top_idx]  # [B, N, k, D]
-        w_hat = (top_probs.unsqueeze(-1) * w_sel).sum(dim=-2)  # [B, N, D]
-        resid = (v_prev - w_hat).transpose(1, 2).contiguous()  # [B, D, N]
-
-        bs, d_dim, _ = resid.shape
-        sem_maps: list[torch.Tensor] = []
-        offset = 0
-        for f in feats:
-            h_l, w_l = f.shape[-2], f.shape[-1]
-            n_l = h_l * w_l
-            sem_maps.append(resid[:, :, offset : offset + n_l].view(bs, d_dim, h_l, w_l))
-            offset += n_l
-        return sem_maps
+        """Delegate V3-SemFB low-rank folded + manifold-gated semantic residual construction to ``SharedLoopBlock``."""
+        loop_block = self.get_loop_block()
+        if loop_block is None or not hasattr(loop_block, "build_sem_feedback_maps"):
+            raise RuntimeError("LoopDetectionModel does not contain a V3-SemFB SharedLoopBlock.")
+        return loop_block.build_sem_feedback_maps(
+            sem_obj=sem_obj,
+            feats=feats,
+            protos=protos,
+            tau=tau,
+            text_proj=text_proj,
+            top_k=top_k,
+        )
 
     def _predict_once(self, x, profile=False, visualize=False, embed=None):
         """Run forward pass, using closed-loop predictive-coding feedback when enabled on V2/V3."""
@@ -832,17 +815,27 @@ class LoopDetectionModel(DetectionModel):
                 sem_fb_maps: list[torch.Tensor] | None = None
                 k_steps = int(loop_block.num_steps)
                 for step in range(k_steps):
-                    h_curr = loop_block.forward_step(
-                        h_curr, f0, step=step, feedback=fb_maps, sem_feedback=sem_fb_maps
-                    )
+                    h_curr = loop_block.forward_step(h_curr, f0, step=step, feedback=fb_maps, sem_feedback=sem_fb_maps)
                     step_pyramids.append(h_curr)
                     if step < k_steps - 1:
                         sem_obj_t = head.forward_sem_obj(h_curr)
                         precomputed_sem_obj.append(sem_obj_t)
-                        fb_maps = self._build_feedback_maps(sem_obj_t, h_curr, head.tau)
+                        cal_tau = getattr(head, "_calibrated_eff_tau", None)
+                        eff_tau = cal_tau if cal_tau is not None else head.tau
+                        fb_maps = self._build_feedback_maps(sem_obj_t, h_curr, eff_tau)
                         if use_sem_fb:
-                            sem_fb_maps = self._build_sem_feedback_maps(
-                                sem_obj_t, h_curr, head.get_normalized_prototypes(), text_proj=head.text_proj
+                            cal_w = getattr(head, "_calibrated_proto_weight", None)
+                            fb_protos = (
+                                torch.nn.functional.normalize(cal_w.float(), dim=-1)
+                                if (cal_w is not None and not head.training)
+                                else head.get_normalized_prototypes()
+                            )
+                            sem_fb_maps = loop_block.build_sem_feedback_maps(
+                                sem_obj=sem_obj_t,
+                                feats=h_curr,
+                                protos=fb_protos,
+                                tau=eff_tau,
+                                text_proj=head.text_proj,
                             )
                     else:
                         precomputed_sem_obj.append(None)
