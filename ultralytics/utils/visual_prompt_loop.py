@@ -22,7 +22,15 @@ import torch.nn.functional as F
 def make_box_gaussian_kernel(
     grid_size: int = 7, sigma: float = 0.55, device: torch.device | str = "cpu"
 ) -> torch.Tensor:
-    """Create a 2D isotropic center-prior Gaussian kernel ``[1, 1, G, G]`` over ``[-1, 1]^2``."""
+    """Create a 2D isotropic center-prior Gaussian kernel ``[1, 1, G, G]`` over ``[-1, 1]^2``.
+
+    Examples:
+        >>> kernel = make_box_gaussian_kernel(grid_size=3, sigma=0.55)
+        >>> tuple(kernel.shape)
+        (1, 1, 3, 3)
+        >>> bool(kernel[0, 0, 1, 1] > kernel[0, 0, 0, 0])
+        True
+    """
     g = max(1, int(grid_size))
     sig = max(float(sigma), 1e-3)
     coords = torch.linspace(-1.0 + 1.0 / g, 1.0 - 1.0 / g, g, device=device, dtype=torch.float32)
@@ -127,6 +135,19 @@ def extract_visual_prototypes_from_pyramid(
         (tuple[list[torch.Tensor], list[torch.Tensor]]):
             - ``protos_per_img``: list of ``[M_b, D]`` unit-norm visual exemplar embeddings
             - ``conf_per_img``: list of ``[M_b]`` Gaussian-weighted box objectness scores
+
+    Examples:
+        >>> _ = torch.manual_seed(0)
+        >>> emb = F.normalize(torch.randn(1, 6, 4), dim=-1)
+        >>> obj = torch.full((1, 6), 0.8)
+        >>> boxes = [torch.tensor([[0.0, 0.0, 2.0, 2.0]])]
+        >>> protos, confs = extract_visual_prototypes_from_pyramid(
+        ...     emb, obj, pyramid_hw=[(2, 2), (1, 1), (1, 1)], strides=[1.0, 2.0, 4.0], ref_boxes_per_img=boxes
+        ... )
+        >>> tuple(protos[0].shape)
+        (1, 4)
+        >>> bool(torch.isfinite(protos[0]).all() and torch.isfinite(confs[0]).all())
+        True
     """
     bs, _, d_dim = emb_match.shape
     dev = emb_match.device
@@ -231,6 +252,15 @@ def slerp_hypersphere(
 
     Returns:
         (torch.Tensor): Unit-norm interpolated prototypes ``[Nc, D]`` in FP32.
+
+    Examples:
+        >>> w_text = torch.tensor([[1.0, 0.0]])
+        >>> w_vis = torch.tensor([[0.0, 1.0]])
+        >>> mixed = slerp_hypersphere(w_text, w_vis, alpha_vis=0.5)
+        >>> bool(torch.allclose(mixed.norm(dim=-1), torch.ones(1), atol=1e-6))
+        True
+        >>> bool(torch.allclose((mixed * w_text).sum(), (mixed * w_vis).sum(), atol=1e-6))
+        True
     """
     wt = F.normalize(w_text.float(), dim=-1)
     wv = F.normalize(w_vis.float(), dim=-1)
@@ -273,6 +303,18 @@ def calibrate_visual_prompt_scalars(
       foreground peak cosine quantiles to the pretrained ``V-T`` logit distribution.
     - ``"platt"``: Warm-starts from ``"quantile"`` and runs 80 steps of 2-parameter logistic BCE
       refinement on ``(pos_vis_cosines, neg_vis_cosines)`` extracted purely from reference train boxes.
+
+    Examples:
+        >>> _ = torch.manual_seed(0)
+        >>> v_samples = torch.randn(40, 4)
+        >>> obj_samples = torch.linspace(0.0, 1.0, 40)
+        >>> w_text = torch.randn(3, 4)
+        >>> w_vis = torch.randn(3, 4)
+        >>> stats = calibrate_visual_prompt_scalars(v_samples, obj_samples, w_text, w_vis, tau_text=8.0, b_text=-4.6)
+        >>> sorted(stats)[:2]
+        ['b_text', 'b_vis']
+        >>> bool(math.isfinite(stats["tau_vis"]) and stats["tau_vis"] > 0.0)
+        True
     """
     v_f = F.normalize(v_samples.detach().float(), dim=-1)
     o_f = obj_samples.detach().float().view(-1)
@@ -376,6 +418,19 @@ def build_effective_prompt_bank(
 
     Returns:
         (tuple[torch.Tensor, torch.Tensor, float]): ``(w_eff [Nc, D], b_eff [Nc], eff_tau)``.
+
+    Examples:
+        >>> w_text = torch.tensor([[1.0, 0.0], [0.0, 1.0]])
+        >>> w_vis = torch.tensor([[0.0, 1.0], [1.0, 0.0]])
+        >>> w_eff, b_eff, eff_tau = build_effective_prompt_bank(
+        ...     w_text, w_vis, tau_text=8.0, b_text=-4.6, tau_vis=10.0, b_vis=-6.5, alpha_vis=0.25
+        ... )
+        >>> tuple(w_eff.shape)
+        (2, 2)
+        >>> tuple(b_eff.shape)
+        (2,)
+        >>> bool(eff_tau == 8.5)
+        True
     """
     if prompt_mode not in {"text", "visual", "hybrid"}:
         raise ValueError(f"prompt_mode must be 'text', 'visual', or 'hybrid', got {prompt_mode!r}")
