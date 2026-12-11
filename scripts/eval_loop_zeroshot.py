@@ -316,6 +316,11 @@ def main() -> None:
         help="Use Fixed AP protocol (top-10,000 detections per category globally, default max_det=1000/img).",
     )
     parser.add_argument("--max-images", type=int, default=0, help="Optional subset limit for quick smoke checks.")
+    parser.add_argument("--backbone-molora", action="store_true", help="Wrap MobileCLIP2 backbone Stage 3-4 with MoLoRA before loading checkpoint.")
+    parser.add_argument("--molora-rank", type=int, default=8)
+    parser.add_argument("--molora-experts", type=int, default=4)
+    parser.add_argument("--molora-top-k", type=int, default=2)
+    parser.add_argument("--molora-router", type=str, default="linear", choices=["linear", "spatial", "hybrid"])
     parser.add_argument("--save-json", type=Path, default=None)
     args = parser.parse_args()
     if args.fixed_ap and args.max_det == 300:
@@ -335,6 +340,31 @@ def main() -> None:
     src_nc = int(sd[proto_keys[0]].shape[0]) if proto_keys else 365
 
     model = LoopDetectionModel(args.cfg, nc=src_nc, verbose=False).to(device)
+    if args.backbone_molora or any(".experts." in k or ".router." in k for k in sd if ".backbone." in k):
+        from ultralytics.nn.peft.molora import MoLoRAConfig, get_peft_molora_model
+
+        bb = model.model[0].backbone
+        target_names = [
+            n
+            for n, m in bb.named_modules()
+            if (
+                ("stages_2" in n or "stages_3" in n)
+                and any(tok in n for tok in (".mlp.fc1", ".mlp.fc2"))
+                and isinstance(m, torch.nn.Conv2d)
+                and m.groups == 1
+            )
+        ]
+        molora_cfg = MoLoRAConfig(
+            r=int(args.molora_rank),
+            alpha=float(args.molora_rank * 2),
+            num_experts=int(args.molora_experts),
+            top_k=min(int(args.molora_top_k), int(args.molora_experts)),
+            router_type=str(args.molora_router),
+            target_modules=target_names,
+            balance_loss_coef=0.01,
+        )
+        get_peft_molora_model(bb, molora_cfg)
+        model.to(device)
     missing, unexpected = model.load_state_dict(sd, strict=False)
     allowed_zero_init = (".fb_convs.", ".fb_sem_proj.", ".fb_sem_convs.", ".alpha_geo.", ".text_adapter")
     bad_missing = [k for k in missing if not any(tag in k for tag in allowed_zero_init)]

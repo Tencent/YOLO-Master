@@ -402,6 +402,21 @@ def main() -> None:
         default=0.0,
         help="Optional upper clamp on learnable logit temperature tau after each step (e.g. 15.0) to prevent zero-shot calibration collapse; 0 disables.",
     )
+    parser.add_argument(
+        "--backbone-molora",
+        action="store_true",
+        help="Freeze pretrained MobileCLIP2 backbone and inject YOLO-PEFT MoLoRA into Stage 3-4 semantic Conv2d layers (Neck/Loop/Head remain fully trainable).",
+    )
+    parser.add_argument("--molora-rank", type=int, default=8, help="LoRA rank r for --backbone-molora (default 8).")
+    parser.add_argument("--molora-experts", type=int, default=4, help="Number of MoLoRA experts (default 4).")
+    parser.add_argument("--molora-top-k", type=int, default=2, help="Top-K active experts per token/feature (default 2).")
+    parser.add_argument(
+        "--molora-router",
+        type=str,
+        default="linear",
+        choices=["linear", "spatial", "hybrid"],
+        help="Router type for --backbone-molora (default linear).",
+    )
     parser.add_argument("--save-dir", type=Path, default=Path("runs/loop_probe/default"))
     args = parser.parse_args()
 
@@ -486,6 +501,45 @@ def main() -> None:
     model.criterion.pseudo_pos_enabled = bool(args.pseudo_pos)
     if args.freeze_obj:
         model.criterion.alpha_bg = 0.0
+
+    # Optional YOLO-PEFT MoLoRA on pretrained MobileCLIP2 backbone Stage 3-4 (locks zero-shot hypersphere against overfitting)
+    if args.backbone_molora:
+        bb = getattr(model.model[0], "backbone", None)
+        if bb is None:
+            raise RuntimeError("--backbone-molora requires a MobileCLIP2Backbone at model.model[0].backbone.")
+        from ultralytics.nn.peft.molora import MoLoRAConfig, get_peft_molora_model
+
+        target_names = [
+            n
+            for n, m in bb.named_modules()
+            if (
+                ("stages_2" in n or "stages_3" in n)
+                and any(tok in n for tok in (".mlp.fc1", ".mlp.fc2"))
+                and isinstance(m, torch.nn.Conv2d)
+                and m.groups == 1
+            )
+        ]
+        if not target_names:
+            raise RuntimeError("--backbone-molora found 0 target Conv2d/Linear layers in stages_2/stages_3.")
+        molora_cfg = MoLoRAConfig(
+            r=int(args.molora_rank),
+            alpha=float(args.molora_rank * 2),
+            num_experts=int(args.molora_experts),
+            top_k=min(int(args.molora_top_k), int(args.molora_experts)),
+            router_type=str(args.molora_router),
+            target_modules=target_names,
+            balance_loss_coef=0.01,
+        )
+        get_peft_molora_model(bb, molora_cfg)
+        if is_main:
+            bb_train = sum(p.numel() for p in bb.parameters() if p.requires_grad) / 1e6
+            bb_total = sum(p.numel() for p in bb.parameters()) / 1e6
+            head_train = sum(p.numel() for p in model.model[1:].parameters() if p.requires_grad) / 1e6
+            print(
+                f"[YOLO-PEFT MoLoRA] Wrapped {len(target_names)} Stage 3-4 backbone layers "
+                f"(r={args.molora_rank}, E={args.molora_experts}, top_k={molora_cfg.top_k}, router={args.molora_router}) | "
+                f"Backbone trainable: {bb_train:.2f}M / {bb_total:.2f}M | Neck+Loop+Head trainable: {head_train:.2f}M"
+            )
 
     # Optional frozen Top-Down Family Teacher (e.g. Ultra/XLarge -> M/S/N) on shared 512-d hypersphere
     family_teacher: LoopDetectionModel | None = None
@@ -728,6 +782,12 @@ def main() -> None:
             with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
                 preds = ddp_model(batch["img"])
                 loss, loss_items = raw_model.criterion(preds, batch)
+                if args.backbone_molora:
+                    from ultralytics.nn.modules.routing_protocol import collect_aux_loss
+
+                    molora_aux = collect_aux_loss(raw_model, device=device, include_kinds=("molora",))
+                    if molora_aux is not None and molora_aux.requires_grad:
+                        loss = loss + molora_aux * float(batch["img"].shape[0])
                 if family_teacher is not None and args.teacher_distill_weight > 0.0:
                     from ultralytics.nn.modules.head_open import compute_free_energy
 
