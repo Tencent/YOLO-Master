@@ -548,22 +548,24 @@ class OpenLoopLoss(nn.Module):
                 )
                 max_gt_iou_t = self._compute_max_gt_iou(pb_px_t, gt_bboxes, mask_gt)
 
-            # Optional STAL small-target progressive boost (upweights < 32x32 px GT anchors in cls & box loss)
+            # Optional STAL small-target progressive boost (upweights < 32x32 px GT anchors in cls & box loss
+            # via per-anchor loss weights while keeping BCE probability targets strictly within [0, 1]).
+            stal_weight_t: torch.Tensor | None = None
             if self.stal_small_boost > 0.0 and fg_mask_t.any():
                 wh_t = (target_bboxes_t[..., 2:4] - target_bboxes_t[..., 0:2]).clamp_min(0.0)
                 area_t = wh_t[..., 0] * wh_t[..., 1]  # [B, N] in pixel^2
                 small_w = 1.0 + self.stal_small_boost * ((1024.0 - area_t) / 1024.0).clamp(0.0, 1.0)
-                target_scores_t = target_scores_t * torch.where(
-                    fg_mask_t, small_w, torch.ones_like(small_w)
-                ).unsqueeze(-1)
+                stal_weight_t = torch.where(fg_mask_t, small_w, torch.ones_like(small_w)).unsqueeze(-1)  # [B, N, 1]
 
             eff_targets_t = (
                 torch.maximum(target_scores_t, pseudo_pos_targets)
                 if pseudo_pos_targets is not None
                 else target_scores_t
-            )
+            ).clamp(0.0, 1.0)
             target_scores_sum = max(eff_targets_t.sum(), 1.0)
             bce_raw = self.bce(sim_t.float(), eff_targets_t.float())
+            if stal_weight_t is not None:
+                bce_raw = bce_raw * stal_weight_t
             if cls_neg_weight is not None:
                 keep_full = (fg_mask_t | pseudo_pos_mask).unsqueeze(-1)
                 w_cls = torch.where(keep_full, torch.ones_like(cls_neg_weight), cls_neg_weight)
@@ -572,13 +574,14 @@ class OpenLoopLoss(nn.Module):
                 cls_loss_t = bce_raw.sum() / target_scores_sum
 
             if fg_mask_t.sum():
+                box_scores_t = target_scores_t * stal_weight_t if stal_weight_t is not None else target_scores_t
                 l_iou, l_dfl = self.bbox_loss(
                     pd_t,
                     pb_grid_t,
                     anchor_points,
                     target_bboxes_t / stride_tensor,
-                    target_scores_t,
-                    max(target_scores_t.sum(), 1.0),
+                    box_scores_t,
+                    max(box_scores_t.sum(), 1.0),
                     fg_mask_t,
                     imgsz,
                     stride_tensor,

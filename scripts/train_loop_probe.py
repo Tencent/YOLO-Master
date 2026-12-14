@@ -260,6 +260,12 @@ def main() -> None:
     parser.add_argument("--lr0", type=float, default=1e-3)
     parser.add_argument("--weight-decay", type=float, default=5e-4)
     parser.add_argument("--eval-interval", type=int, default=10)
+    parser.add_argument(
+        "--save-steps",
+        type=int,
+        default=0,
+        help="Optional intra-epoch checkpoint interval in optimizer steps (0 disables; useful on interruptible nodes).",
+    )
     parser.add_argument("--close-mosaic", type=int, default=15, help="Disable mosaic for final N epochs.")
     parser.add_argument(
         "--p-step1",
@@ -284,8 +290,16 @@ def main() -> None:
     )
     parser.add_argument("--log-steps", type=int, default=500, help="Print intra-epoch progress every N steps.")
     parser.add_argument("--lambda-mono", type=float, default=1.0, help="Weight for L_mono (set 0.0 for ablation).")
+    parser.add_argument(
+        "--lambda-open",
+        type=float,
+        default=0.25,
+        help="Weight for L_open open-set pseudo-unknown repulsion (set 0.0 in Mode B OV pretraining to protect unlabeled long-tail objects).",
+    )
     parser.add_argument("--eta-anti-assim", type=float, default=1.5, help="Weight for L_open anti-assimilation term.")
-    parser.add_argument("--disable-f0", action="store_true", help="Ablation: disable Prelude F0 input injection for t>=2.")
+    parser.add_argument(
+        "--disable-f0", action="store_true", help="Ablation: disable Prelude F0 input injection for t>=2."
+    )
     parser.add_argument("--shared-bn", action="store_true", help="Ablation: force Shared BN across all loop steps.")
     parser.add_argument(
         "--freeze-obj",
@@ -409,13 +423,26 @@ def main() -> None:
     )
     parser.add_argument("--molora-rank", type=int, default=8, help="LoRA rank r for --backbone-molora (default 8).")
     parser.add_argument("--molora-experts", type=int, default=4, help="Number of MoLoRA experts (default 4).")
-    parser.add_argument("--molora-top-k", type=int, default=2, help="Top-K active experts per token/feature (default 2).")
+    parser.add_argument(
+        "--molora-top-k", type=int, default=2, help="Top-K active experts per token/feature (default 2)."
+    )
     parser.add_argument(
         "--molora-router",
         type=str,
         default="linear",
         choices=["linear", "spatial", "hybrid"],
         help="Router type for --backbone-molora (default linear).",
+    )
+    parser.add_argument(
+        "--molora-mode",
+        type=str,
+        default="semantic_only",
+        choices=["semantic_only", "freeze_all"],
+        help=(
+            "Backbone freezing policy under --backbone-molora: 'semantic_only' (default) unfreezes Stage 1-2 (P2/P3) "
+            "and spatial downsample/token_mixer convs for sharp AP75/AP_s localization while freezing Stage 3-4 CLIP "
+            "semantic FFN & global attention; 'freeze_all' freezes the entire base backbone."
+        ),
     )
     parser.add_argument("--save-dir", type=Path, default=Path("runs/loop_probe/default"))
     args = parser.parse_args()
@@ -434,9 +461,7 @@ def main() -> None:
     train_dataset = build_yolo_dataset(
         cfg=hyp, img_path=data_dict["train"], batch=per_gpu_batch, data=data_dict, mode="train", rect=False, stride=32
     )
-    train_loader = build_dataloader(
-        train_dataset, batch=per_gpu_batch, workers=args.workers, shuffle=True, rank=rank
-    )
+    train_loader = build_dataloader(train_dataset, batch=per_gpu_batch, workers=args.workers, shuffle=True, rank=rank)
 
     val_loader = None
     has_open_val = "val_open_labels" in data_dict
@@ -455,9 +480,11 @@ def main() -> None:
         sd = ckpt.get("ema") or ckpt.get("model") or ckpt
         cur_sd = model.state_dict()
         filtered = {k: v for k, v in sd.items() if k in cur_sd and cur_sd[k].shape == v.shape}
-        missing, unexpected = model.load_state_dict(filtered, strict=False)
+        missing, _unexpected = model.load_state_dict(filtered, strict=False)
         if is_main:
-            print(f"[Weights] Loaded {len(filtered)}/{len(cur_sd)} tensors from {args.weights} (missing={len(missing)})")
+            print(
+                f"[Weights] Loaded {len(filtered)}/{len(cur_sd)} tensors from {args.weights} (missing={len(missing)})"
+            )
     if args.text_prototypes:
         proto_blob = torch.load(args.text_prototypes, map_location="cpu", weights_only=False)
         text_emb = proto_blob["embeddings"] if isinstance(proto_blob, dict) else proto_blob
@@ -491,6 +518,7 @@ def main() -> None:
     model.args = hyp
     model.criterion = model.init_criterion()
     model.criterion.lambda_mono = float(args.lambda_mono)
+    model.criterion.lambda_open = float(args.lambda_open)
     model.criterion.eta = float(args.eta_anti_assim)
     model.criterion.stal_small_boost = float(args.stal_small_boost)
     model.criterion.lambda_distill = float(args.lambda_distill)
@@ -531,13 +559,34 @@ def main() -> None:
             balance_loss_coef=0.01,
         )
         get_peft_molora_model(bb, molora_cfg)
+        n_spatial_unfrozen = 0
+        if args.molora_mode == "semantic_only":
+            # Re-unfreeze spatial localization layers (Stage 1-2 P2/P3 + spatial downsample/local token_mixer)
+            # while keeping Stage 3-4 CLIP semantic FFN base weights (wrapped by MoLoRA) & global attention frozen.
+            for pname, p in bb.named_parameters():
+                if p.requires_grad:
+                    continue
+                is_early_spatial = (
+                    pname.startswith("stem.")
+                    or pname.startswith("stages_0.")
+                    or pname.startswith("stages_1.")
+                )
+                is_mid_spatial = (
+                    ("stages_2." in pname or "stages_3." in pname)
+                    and any(tok in pname for tok in (".downsample.", ".token_mixer."))
+                    and not any(tok in pname for tok in (".qkv.", ".proj."))
+                )
+                if is_early_spatial or is_mid_spatial:
+                    p.requires_grad = True
+                    n_spatial_unfrozen += 1
         if is_main:
             bb_train = sum(p.numel() for p in bb.parameters() if p.requires_grad) / 1e6
             bb_total = sum(p.numel() for p in bb.parameters()) / 1e6
             head_train = sum(p.numel() for p in model.model[1:].parameters() if p.requires_grad) / 1e6
             print(
-                f"[YOLO-PEFT MoLoRA] Wrapped {len(target_names)} Stage 3-4 backbone layers "
+                f"[YOLO-PEFT MoLoRA] mode={args.molora_mode} | Wrapped {len(target_names)} Stage 3-4 FFN layers "
                 f"(r={args.molora_rank}, E={args.molora_experts}, top_k={molora_cfg.top_k}, router={args.molora_router}) | "
+                f"Spatial tensors unfrozen: {n_spatial_unfrozen} | "
                 f"Backbone trainable: {bb_train:.2f}M / {bb_total:.2f}M | Neck+Loop+Head trainable: {head_train:.2f}M"
             )
 
@@ -601,7 +650,11 @@ def main() -> None:
             if not p.requires_grad:
                 continue
             if ".model.0.backbone." in name or name.startswith("model.0.backbone."):
-                bb_params.append(p)
+                # Freshly initialized MoLoRA adapters/routers train at full 1.0x LR; pretrained spatial backbone uses backbone_lr_scale
+                if any(tok in name for tok in (".experts.", ".router.", ".lora_")):
+                    other_params.append(p)
+                else:
+                    bb_params.append(p)
             elif "text_adapter" in name:
                 reprta_params.append(p)
             else:
@@ -609,7 +662,11 @@ def main() -> None:
         param_groups = []
         if bb_params:
             param_groups.append(
-                {"params": bb_params, "lr": args.lr0 * args.backbone_lr_scale, "lr_scale": float(args.backbone_lr_scale)}
+                {
+                    "params": bb_params,
+                    "lr": args.lr0 * args.backbone_lr_scale,
+                    "lr_scale": float(args.backbone_lr_scale),
+                }
             )
         if reprta_params:
             param_groups.append(
@@ -645,12 +702,16 @@ def main() -> None:
         ddp_model.train()
 
         # Close Mosaic augmentation for the final N epochs (standard YOLO convergence boost)
-        if args.close_mosaic > 0 and not mosaic_closed and epoch >= (args.epochs - args.close_mosaic):
-            if hasattr(train_dataset, "close_mosaic"):
-                train_dataset.close_mosaic(hyp)
-                mosaic_closed = True
-                if is_main:
-                    print(f"[Epoch {epoch + 1:03d}] Closing Mosaic augmentation for final {args.close_mosaic} epochs.")
+        if (
+            args.close_mosaic > 0
+            and not mosaic_closed
+            and epoch >= (args.epochs - args.close_mosaic)
+            and hasattr(train_dataset, "close_mosaic")
+        ):
+            train_dataset.close_mosaic(hyp)
+            mosaic_closed = True
+            if is_main:
+                print(f"[Epoch {epoch + 1:03d}] Closing Mosaic augmentation for final {args.close_mosaic} epochs.")
 
         if world_size > 1 and hasattr(train_loader, "sampler") and hasattr(train_loader.sampler, "set_epoch"):
             train_loader.sampler.set_epoch(epoch)
@@ -708,7 +769,7 @@ def main() -> None:
                     neg_parts: list[torch.Tensor] = []
                     n_rem = n_neg
                     if hard_neg_table is not None and pos_cls.numel() > 0:
-                        n_hard = min(n_rem, max(1, int(round(n_neg * args.hard_neg_ratio))))
+                        n_hard = min(n_rem, max(1, round(n_neg * args.hard_neg_ratio)))
                         hn_pool = hard_neg_table[pos_cls.cpu()].reshape(-1).long()
                         hn_pool = hn_pool[~torch.isin(hn_pool, pos_cls)]
                         if hn_pool.numel() > 0:
@@ -822,7 +883,9 @@ def main() -> None:
                     if fg_t.any():
                         w_t = t_obj[fg_t]
                         w_sum = w_t.sum().clamp_min(1.0)
-                        l_emb_kd = ((1.0 - (s_emb[fg_t] * t_emb[fg_t]).sum(dim=-1).clamp(-1.0, 1.0)) * w_t).sum() / w_sum
+                        l_emb_kd = (
+                            (1.0 - (s_emb[fg_t] * t_emb[fg_t]).sum(dim=-1).clamp(-1.0, 1.0)) * w_t
+                        ).sum() / w_sum
                         t_kd = 2.0
                         l_kl_kd = (
                             (
@@ -842,12 +905,18 @@ def main() -> None:
                             s_ek = compute_free_energy(s_last.get("cos_logits", s_last["sim"]), s_tau)
                             s_dE = s_e1 - s_ek
                             # Per-image Z-score standardization makes energy dynamics scale-invariant across tiers
-                            s_dE_z = (s_dE - s_dE.mean(dim=-1, keepdim=True)) / s_dE.std(dim=-1, keepdim=True).clamp_min(1e-4)
-                            t_dE_z = (t_dE - t_dE.mean(dim=-1, keepdim=True)) / t_dE.std(dim=-1, keepdim=True).clamp_min(1e-4)
+                            s_dE_z = (s_dE - s_dE.mean(dim=-1, keepdim=True)) / s_dE.std(
+                                dim=-1, keepdim=True
+                            ).clamp_min(1e-4)
+                            t_dE_z = (t_dE - t_dE.mean(dim=-1, keepdim=True)) / t_dE.std(
+                                dim=-1, keepdim=True
+                            ).clamp_min(1e-4)
                             l_dE_kd = (
                                 torch.nn.functional.smooth_l1_loss(s_dE_z[fg_t], t_dE_z[fg_t], reduction="none") * w_t
                             ).sum() / w_sum
-                            s_drift = 1.0 - (s_last["emb"].float() * s_first["emb"].float()).sum(dim=-1).clamp(-1.0, 1.0)
+                            s_drift = 1.0 - (s_last["emb"].float() * s_first["emb"].float()).sum(dim=-1).clamp(
+                                -1.0, 1.0
+                            )
                             l_drift_kd = (
                                 torch.nn.functional.smooth_l1_loss(s_drift[fg_t], t_drift[fg_t], reduction="none") * w_t
                             ).sum() / w_sum
@@ -862,9 +931,7 @@ def main() -> None:
                     bs_cur = float(batch["img"].shape[0])
                     loss = (
                         loss
-                        + float(args.teacher_distill_weight)
-                        * (l_emb_kd + 0.5 * l_kl_kd + l_obj_kd + l_dyn_kd)
-                        * bs_cur
+                        + float(args.teacher_distill_weight) * (l_emb_kd + 0.5 * l_kl_kd + l_obj_kd + l_dyn_kd) * bs_cur
                     )
 
             raw_model.model[-1].set_active_classes(None)
@@ -885,6 +952,19 @@ def main() -> None:
                 raw_model.model[-1].logit_scale.data.clamp_(max=math.log(float(args.tau_max)))
             if ema is not None:
                 ema.update(raw_model)
+
+            if is_main and args.save_steps > 0 and ((n_steps + 1) % args.save_steps == 0):
+                ckpt_payload = {
+                    "epoch": epoch + 1,
+                    "step": n_steps + 1,
+                    "model": raw_model.state_dict(),
+                    "ema": ema.ema.state_dict() if ema is not None else None,
+                    "args": {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
+                }
+                tmp_ckpt = args.save_dir / "step_latest.pt.tmp"
+                torch.save(ckpt_payload, tmp_ckpt)
+                tmp_ckpt.replace(args.save_dir / "step_latest.pt")
+                torch.save(ckpt_payload, args.save_dir / "last.pt")
 
             running_items += loss_items.to(device)
             n_steps += 1
