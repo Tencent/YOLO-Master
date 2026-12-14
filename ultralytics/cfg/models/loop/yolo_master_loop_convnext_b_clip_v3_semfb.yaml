@@ -1,0 +1,13 @@
+# YOLO-Master-Loop-ConvNeXt-Base-CLIP-V3-SemFB (~99M params, pure ConvNet multi-scale dense localization + LAION-2B CLIP)
+# Uses OpenCLIP LAION-2B pretrained ConvNeXt-Base (87.6M, pure 7x7 DWConv P3/P4/P5) + C=320 V3-SemFB + Zero-Overhead RepRTA.
+
+nc: 365
+scales:
+  x: [1.0, 1.0, 1024]
+
+backbone:
+  - [-1, 1, MobileCLIP2Backbone, ["convnext_base.clip_laion2b_augreg", 320, "timm_in1k"]] # 0: ConvNeXt-Base-CLIP -> C=320
+
+head:
+  - [-1, 1, SharedLoopBlock, [320, 2, 2, 4, True, 512]] # 1: C=320, K=2, V3-SemFB
+  - [-1, 1, OpenCodaHead, [nc, 320, 16, "text", 512, True]] # 2: C=320 -> 512 MobileCLIP2-B + Zero-Overhead RepRTA
