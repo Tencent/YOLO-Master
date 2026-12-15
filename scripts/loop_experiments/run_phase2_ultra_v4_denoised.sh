@@ -40,7 +40,7 @@ fi
   --data "$DATA_YAML" \
   --text-prototypes "$PROTO_PT" \
   --obj-neg-mode loop_geo \
-  --dynamic-vocab 160 --dynamic-vocab-core 365 --hard-neg-ratio 0.35 \
+  --dynamic-vocab 160 --dynamic-vocab-core 365 --hard-neg-ratio 0.35 --hard-neg-min-cos 0.55 --hard-neg-max-cos 0.80 --rare-neg-ratio 0.35 --rare-neg-power 0.5 --sem-neg-ignore-thr 0.82 \
   --stal-small-boost 1.0 --use-progloss --multi-scale --lambda-distill 0.2 --lambda-open 0.0 \
   --backbone-molora --molora-mode semantic_only --molora-rank 8 --molora-experts 4 --molora-top-k 2 --molora-router linear \
   --text-jitter 0.03 --tau-max 15.0 \

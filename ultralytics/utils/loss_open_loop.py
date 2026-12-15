@@ -124,6 +124,7 @@ class OpenLoopLoss(nn.Module):
         self.pseudo_pos_enabled: bool = False  # Stage-2 final-20%-epoch dynamic-quantile pseudo-positive promotion
         self.pseudo_pos_start_ratio: float = 0.80
         self.max_pseudo_pos_per_img: int = 3
+        self.sem_neg_ignore_thr: float = 0.0  # Ignore negative cls BCE when cos(proto_pos, proto_neg) > thr (e.g. 0.82)
 
         self.epoch_progress: float = 0.0  # Updated by trainer callback via set_epoch_progress
         self.ema_momentum: float = 0.99
@@ -328,6 +329,42 @@ class OpenLoopLoss(nn.Module):
         off_diag = sim[eye_mask]
         return F.relu(off_diag - self.m_proto).pow(2).mean()
 
+    @torch.no_grad()
+    def _build_sem_conflict_matrix(self, prototypes: torch.Tensor) -> torch.Tensor | None:
+        """Build `[M, M]` float mask of off-diagonal near-synonym pairs with cosine > ``sem_neg_ignore_thr``."""
+        thr = float(self.sem_neg_ignore_thr)
+        if thr <= 0.0 or thr >= 1.0 or prototypes.ndim != 2 or prototypes.shape[0] <= 1:
+            return None
+        w = F.normalize(prototypes.detach().float(), dim=-1)
+        sim = torch.matmul(w, w.t())
+        conflict = sim > thr
+        conflict.fill_diagonal_(False)
+        if not bool(conflict.any().item()):
+            return None
+        return conflict.to(dtype=torch.float32)
+
+    @torch.no_grad()
+    def _compute_sem_neg_keep_mask(
+        self,
+        eff_targets: torch.Tensor,
+        sem_conflict: torch.Tensor | None,
+    ) -> tuple[torch.Tensor | None, int]:
+        """Return `[B, N, M]` binary keep mask zeroing negative BCE on classes with cos > thr to an anchor's positive class."""
+        if sem_conflict is None:
+            return None, 0
+        pos_cls_mask = eff_targets > 0.0
+        pos_anchor = pos_cls_mask.any(dim=-1)  # [B, N]
+        if not bool(pos_anchor.any().item()):
+            return None, 0
+        pos_f = pos_cls_mask[pos_anchor].to(dtype=sem_conflict.dtype)  # [P, M]
+        ignore_p = (torch.matmul(pos_f, sem_conflict) > 0.0) & (~pos_cls_mask[pos_anchor])
+        ignored = int(ignore_p.sum().item())
+        if ignored == 0:
+            return None, 0
+        keep = torch.ones_like(eff_targets, dtype=torch.float32)
+        keep[pos_anchor] = (~ignore_p).to(dtype=torch.float32)
+        return keep, ignored
+
     def forward(self, preds: dict[str, Any], batch: dict[str, Any]) -> tuple[torch.Tensor, torch.Tensor]:
         """Compute total training loss and detached 6-component log vector.
 
@@ -522,6 +559,19 @@ class OpenLoopLoss(nn.Module):
                             soft_val = (0.5 * top_p[pseudo_pos_mask]).to(dtype=pseudo_pos_targets.dtype)
                             pseudo_pos_targets[pseudo_pos_mask, top_c[pseudo_pos_mask]] = soft_val
 
+        # Semantic-Aware Negative Masking: shield near-synonym classes (cos > sem_neg_ignore_thr) from negative BCE
+        sem_conflict = self._build_sem_conflict_matrix(prototypes)
+        sem_neg_ignored_count = 0
+        sem_keep_last_fg: torch.Tensor | None = None
+        if sem_conflict is not None and fg_mask_last.any():
+            with torch.no_grad():
+                last_pos_fg = target_scores_last[fg_mask_last] > 0.0
+                ignore_last_fg = (torch.matmul(last_pos_fg.to(dtype=sem_conflict.dtype), sem_conflict) > 0.0) & (
+                    ~last_pos_fg
+                )
+                if bool(ignore_last_fg.any().item()):
+                    sem_keep_last_fg = (~ignore_last_fg).to(dtype=torch.float32)
+
         for t, s_pred in enumerate(steps_pred):
             wt = step_weights[t]
             sim_t = s_pred["sim"]
@@ -563,7 +613,11 @@ class OpenLoopLoss(nn.Module):
                 else target_scores_t
             ).clamp(0.0, 1.0)
             target_scores_sum = max(eff_targets_t.sum(), 1.0)
+            sem_keep_t, sem_ign_t = self._compute_sem_neg_keep_mask(eff_targets_t, sem_conflict)
+            sem_neg_ignored_count += sem_ign_t
             bce_raw = self.bce(sim_t.float(), eff_targets_t.float())
+            if sem_keep_t is not None:
+                bce_raw = bce_raw * sem_keep_t
             if stal_weight_t is not None:
                 bce_raw = bce_raw * stal_weight_t
             if cls_neg_weight is not None:
@@ -608,7 +662,11 @@ class OpenLoopLoss(nn.Module):
 
             # Per-anchor losses evaluated on the unified final-step positive mask for L_mono.
             if fg_mask_last.any():
-                cls_elem = self.bce(sim_t[fg_mask_last].float(), target_scores_last[fg_mask_last].float()).mean(dim=-1)
+                cls_bce_fg = self.bce(sim_t[fg_mask_last].float(), target_scores_last[fg_mask_last].float())
+                if sem_keep_last_fg is not None:
+                    cls_elem = (cls_bce_fg * sem_keep_last_fg).sum(dim=-1) / sem_keep_last_fg.sum(dim=-1).clamp_min(1.0)
+                else:
+                    cls_elem = cls_bce_fg.mean(dim=-1)
                 box_elem = (
                     1.0
                     - bbox_iou(
@@ -733,6 +791,7 @@ class OpenLoopLoss(nn.Module):
                 "pseudo_unk_count": float(pseudo_unk_count),
                 "cls_exempt_count": float(cls_exempt_count),
                 "pseudo_pos_count": float(pseudo_pos_count),
+                "sem_neg_ignored": float(sem_neg_ignored_count),
                 "tau": float(tau.detach().item()),
             }
 

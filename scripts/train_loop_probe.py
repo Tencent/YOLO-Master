@@ -246,6 +246,149 @@ def _compute_ema_k3_teacher(
         ema_model.set_loop_steps(prev_k)
 
 
+@torch.no_grad()
+def build_hard_neg_table(
+    prototypes: torch.Tensor,
+    min_cos: float = 0.55,
+    max_cos: float = 0.80,
+    k_hn: int = 24,
+    device: torch.device | str = "cpu",
+) -> torch.Tensor:
+    """Precompute semantic-safe hard-negative table ``[Nc, k_hn]`` with cosine strictly in ``[min_cos, max_cos]``.
+
+    Entries outside ``[min_cos, max_cos]`` (including self and near-synonyms ``> max_cos``) are stored as ``-1``
+    so callers never mine near-synonyms or unrelated random classes as hard negatives.
+    """
+    nc = int(prototypes.shape[0])
+    k_eff = min(int(k_hn), max(1, nc - 1))
+    if nc <= 1:
+        return torch.full((nc, 1), -1, dtype=torch.int32)
+
+    w_all = torch.nn.functional.normalize(prototypes.detach().float(), dim=-1).to(device)
+    chunks: list[torch.Tensor] = []
+    for s0 in range(0, nc, 2048):
+        s1 = min(s0 + 2048, nc)
+        sim_c = torch.matmul(w_all[s0:s1], w_all.t())  # [chunk, Nc]
+        # Mask diagonal (self), near-synonyms (> max_cos), and unrelated low-similarity classes (< min_cos)
+        row_ids = torch.arange(s0, s1, device=device)
+        sim_c[torch.arange(s1 - s0, device=device), row_ids] = -2.0
+        invalid = (sim_c > float(max_cos)) | (sim_c < float(min_cos))
+        sim_c.masked_fill_(invalid, -2.0)
+        top_vals, top_idx = torch.topk(sim_c, k=k_eff, dim=-1)
+        top_idx = torch.where(top_vals > -1.5, top_idx, torch.full_like(top_idx, -1))
+        chunks.append(top_idx.cpu().to(torch.int32))
+    del w_all
+    return torch.cat(chunks, dim=0)
+
+
+def build_rare_neg_probs(labels: list[dict], nc: int, power: float = 0.5) -> torch.Tensor | None:
+    """Build inverse-frequency rare-class sampling distribution ``p_c ∝ (f_c + 1)^(-power)`` over active classes."""
+    if nc <= 0 or not labels:
+        return None
+    counts = np.zeros(int(nc), dtype=np.int64)
+    for item in labels:
+        cls_arr = item.get("cls")
+        if cls_arr is None or len(cls_arr) == 0:
+            continue
+        c = np.asarray(cls_arr).reshape(-1).astype(np.int64, copy=False)
+        valid = c[(c >= 0) & (c < nc)]
+        if valid.size > 0:
+            counts += np.bincount(valid, minlength=nc)
+    active = counts > 0
+    if not bool(active.any()):
+        return None
+    weights = np.zeros(int(nc), dtype=np.float64)
+    weights[active] = np.power(counts[active].astype(np.float64) + 1.0, -float(power))
+    total = float(weights.sum())
+    if total <= 0.0:
+        return None
+    probs = torch.from_numpy((weights / total).astype(np.float32))
+    return probs
+
+
+def sample_dynamic_vocab(
+    pos_cls: torch.Tensor,
+    nc: int,
+    dynamic_vocab: int,
+    hard_neg_table: torch.Tensor | None = None,
+    hard_neg_ratio: float = 0.0,
+    rare_neg_probs: torch.Tensor | None = None,
+    rare_neg_ratio: float = 0.0,
+    core_k: int = 0,
+) -> torch.Tensor:
+    """3-tier Dynamic Batch Vocabulary sampler: (1) Semantic-Safe Hard, (2) Inverse-Freq Rare, (3) Global/Core."""
+    pos_cls = pos_cls.view(-1).long().cpu()
+    pos_cls = pos_cls[(pos_cls >= 0) & (pos_cls < nc)].unique()
+    n_neg = max(0, int(dynamic_vocab) - int(pos_cls.numel()))
+    if n_neg <= 0:
+        out = pos_cls.sort().values
+        return out if out.numel() > 0 else torch.arange(min(int(dynamic_vocab), nc), dtype=torch.long)
+
+    neg_parts: list[torch.Tensor] = []
+    used = pos_cls
+    n_rem = n_neg
+
+    # Tier 1: Semantic-safe moderate-similarity hard negatives (cos in [min_cos, max_cos])
+    if hard_neg_table is not None and hard_neg_ratio > 0.0 and pos_cls.numel() > 0 and n_rem > 0:
+        n_hard = min(n_rem, max(1, round(n_neg * float(hard_neg_ratio))))
+        hn_pool = hard_neg_table[pos_cls].reshape(-1).long()
+        hn_pool = hn_pool[hn_pool >= 0].unique()
+        if used.numel() > 0 and hn_pool.numel() > 0:
+            hn_pool = hn_pool[~torch.isin(hn_pool, used)]
+        if hn_pool.numel() > 0:
+            perm = torch.randperm(hn_pool.numel())
+            neg_hard = hn_pool[perm[:n_hard]]
+            neg_parts.append(neg_hard)
+            used = torch.cat([used, neg_hard]) if used.numel() > 0 else neg_hard
+            n_rem = max(0, n_rem - int(neg_hard.numel()))
+
+    # Tier 2: Inverse-frequency rare-prioritized negatives (ensures 10K-50K long-tail classes get regular coverage)
+    if rare_neg_probs is not None and rare_neg_ratio > 0.0 and n_rem > 0:
+        n_rare = min(n_rem, max(1, round(n_neg * float(rare_neg_ratio))))
+        draw_k = max(n_rare * 3 + 32, n_rare)
+        rare_cand = torch.multinomial(rare_neg_probs, num_samples=draw_k, replacement=True).long().unique()
+        if used.numel() > 0 and rare_cand.numel() > 0:
+            rare_cand = rare_cand[~torch.isin(rare_cand, used)]
+        if rare_cand.numel() > 0:
+            perm = torch.randperm(rare_cand.numel())
+            neg_rare = rare_cand[perm[:n_rare]]
+            neg_parts.append(neg_rare)
+            used = torch.cat([used, neg_rare]) if used.numel() > 0 else neg_rare
+            n_rem = max(0, n_rem - int(neg_rare.numel()))
+
+    # Tier 3: Global uniform / core-tail stratified negatives (maintains global calibration)
+    if n_rem > 0 and 0 < int(core_k) < nc:
+        n_core = min(n_rem // 2, int(core_k))
+        n_tail = n_rem - n_core
+        core_pool = torch.randperm(int(core_k), dtype=torch.long)
+        if used.numel() > 0:
+            core_pool = core_pool[~torch.isin(core_pool, used)]
+        neg_core = core_pool[:n_core]
+        if neg_core.numel() > 0:
+            neg_parts.append(neg_core)
+            used = torch.cat([used, neg_core]) if used.numel() > 0 else neg_core
+        n_tail = n_rem - int(neg_core.numel())
+        if n_tail > 0:
+            tail_cand = torch.randint(int(core_k), nc, (n_tail * 3 + 32,), dtype=torch.long).unique()
+            if used.numel() > 0 and tail_cand.numel() > 0:
+                tail_cand = tail_cand[~torch.isin(tail_cand, used)]
+            if tail_cand.numel() > 0:
+                perm = torch.randperm(tail_cand.numel())
+                neg_parts.append(tail_cand[perm[:n_tail]])
+    elif n_rem > 0:
+        neg_cand = torch.randint(0, nc, (n_rem * 3 + 32,), dtype=torch.long).unique()
+        if used.numel() > 0 and neg_cand.numel() > 0:
+            neg_cand = neg_cand[~torch.isin(neg_cand, used)]
+        if neg_cand.numel() > 0:
+            perm = torch.randperm(neg_cand.numel())
+            neg_parts.append(neg_cand[perm[:n_rem]])
+
+    active_ids = torch.cat([pos_cls] + neg_parts).unique().sort().values
+    if active_ids.numel() == 0:
+        active_ids = torch.arange(min(int(dynamic_vocab), nc), dtype=torch.long)
+    return active_ids
+
+
 def main() -> None:
     """CLI entrypoint for YOLO-Master-Loop DDP probe training."""
     parser = argparse.ArgumentParser(description="Train and probe YOLO-Master-Loop on VOC-COCO Task-1.")
@@ -346,7 +489,37 @@ def main() -> None:
         "--hard-neg-ratio",
         type=float,
         default=0.0,
-        help="Fraction of dynamic-vocab negatives mined from semantic hard neighbors (cos in [0.45, 0.93], synonym-safe).",
+        help="Tier-1 fraction of dynamic-vocab negatives mined from semantic hard neighbors (cos in [min_cos, max_cos]).",
+    )
+    parser.add_argument(
+        "--hard-neg-min-cos",
+        type=float,
+        default=0.55,
+        help="Lower cosine similarity bound for Tier-1 semantic hard negatives (default 0.55).",
+    )
+    parser.add_argument(
+        "--hard-neg-max-cos",
+        type=float,
+        default=0.80,
+        help="Upper cosine similarity bound for Tier-1 semantic hard negatives (default 0.80, strictly below synonym zone).",
+    )
+    parser.add_argument(
+        "--rare-neg-ratio",
+        type=float,
+        default=0.0,
+        help="Tier-2 fraction of dynamic-vocab negatives sampled via inverse-frequency rare-class weighting (e.g. 0.35).",
+    )
+    parser.add_argument(
+        "--rare-neg-power",
+        type=float,
+        default=0.5,
+        help="Inverse-frequency exponent alpha in p_c ∝ (f_c + 1)^(-alpha) for Tier-2 rare negative sampling (default 0.5).",
+    )
+    parser.add_argument(
+        "--sem-neg-ignore-thr",
+        type=float,
+        default=0.0,
+        help="Semantic-Aware Negative Masking threshold: ignore negative cls BCE when cos(proto_pos, proto_neg) > thr (e.g. 0.82); 0 disables.",
     )
     parser.add_argument(
         "--use-progloss",
@@ -527,8 +700,11 @@ def main() -> None:
     model.criterion.distill_mode = str(args.distill_mode)
     model.criterion.cls_neg_exempt = bool(args.cls_neg_exempt)
     model.criterion.pseudo_pos_enabled = bool(args.pseudo_pos)
+    model.criterion.sem_neg_ignore_thr = float(args.sem_neg_ignore_thr)
     if args.freeze_obj:
         model.criterion.alpha_bg = 0.0
+    if is_main and args.sem_neg_ignore_thr > 0.0:
+        print(f"[SemNegMask] Enabled Semantic-Aware Negative Masking: ignore negative cls BCE when cos > {args.sem_neg_ignore_thr:.2f}.")
 
     # Optional YOLO-PEFT MoLoRA on pretrained MobileCLIP2 backbone Stage 3-4 (locks zero-shot hypersphere against overfitting)
     if args.backbone_molora:
@@ -613,26 +789,33 @@ def main() -> None:
                 f"(weight={args.teacher_distill_weight})."
             )
 
-    # Precompute synonym-safe semantic hard-negative lookup table [Nc, K_hn] from prototypes (cos in [0.45, 0.93])
+    # Precompute Tier-1 semantic-safe hard-negative lookup table [Nc, K_hn] (cos in [hard_neg_min_cos, hard_neg_max_cos])
     hard_neg_table: torch.Tensor | None = None
     if args.hard_neg_ratio > 0.0 and args.dynamic_vocab > 0 and args.dynamic_vocab < nc:
-        with torch.no_grad():
-            w_all = torch.nn.functional.normalize(model.model[-1].prototypes.detach().float(), dim=-1).to(device)
-            k_hn = min(24, max(1, nc - 1))
-            chunks = []
-            for s0 in range(0, nc, 2048):
-                s1 = min(s0 + 2048, nc)
-                sim_c = torch.matmul(w_all[s0:s1], w_all.t())  # [chunk, Nc]
-                # Mask self and near-exact synonyms (cos > 0.93) to prevent false-negative synonym suppression
-                sim_c.masked_fill_(sim_c > 0.93, -2.0)
-                top_idx = torch.topk(sim_c, k=k_hn, dim=-1).indices.cpu().to(torch.int32)
-                chunks.append(top_idx)
-            hard_neg_table = torch.cat(chunks, dim=0)  # [Nc, k_hn] on CPU
-            del w_all
+        hard_neg_table = build_hard_neg_table(
+            model.model[-1].prototypes,
+            min_cos=float(args.hard_neg_min_cos),
+            max_cos=float(args.hard_neg_max_cos),
+            k_hn=24,
+            device=device,
+        )
         if is_main:
+            valid_frac = float((hard_neg_table >= 0).float().mean().item()) * 100.0
             print(
-                f"[HardNeg] Built synonym-safe semantic hard-negative table {tuple(hard_neg_table.shape)} "
-                f"(ratio={args.hard_neg_ratio:.2f}, cos<=0.93)."
+                f"[HardNeg] Built Tier-1 semantic-safe hard-negative table {tuple(hard_neg_table.shape)} "
+                f"(ratio={args.hard_neg_ratio:.2f}, cos in [{args.hard_neg_min_cos:.2f}, {args.hard_neg_max_cos:.2f}], "
+                f"valid_slots={valid_frac:.1f}%)."
+            )
+
+    # Precompute Tier-2 inverse-frequency rare-class negative sampling distribution p_c ∝ (f_c + 1)^(-power)
+    rare_neg_probs: torch.Tensor | None = None
+    if args.rare_neg_ratio > 0.0 and args.dynamic_vocab > 0 and args.dynamic_vocab < nc:
+        rare_neg_probs = build_rare_neg_probs(getattr(train_dataset, "labels", []), nc=nc, power=float(args.rare_neg_power))
+        if is_main and rare_neg_probs is not None:
+            active_cls = int((rare_neg_probs > 0).sum().item())
+            print(
+                f"[RareNeg] Built Tier-2 inverse-frequency distribution over {active_cls:,}/{nc:,} active classes "
+                f"(ratio={args.rare_neg_ratio:.2f}, power={args.rare_neg_power:.2f})."
             )
 
     if world_size > 1:
@@ -759,48 +942,19 @@ def main() -> None:
                 step_k = int(step_tensor.item())
             raw_model.set_loop_steps(step_k)
 
-            # Optional Dynamic Batch Vocabulary (eliminates false-negative synonym suppression & scales to 50K+ classes)
+            # Optional 3-Tier Dynamic Batch Vocabulary (Hard + Inverse-Freq Rare + Global/Core; scales to 50K+ classes)
             active_ids: torch.Tensor | None = None
             if args.dynamic_vocab > 0 and args.dynamic_vocab < nc:
-                pos_cls = batch["cls"].view(-1).long()
-                pos_cls = pos_cls[(pos_cls >= 0) & (pos_cls < nc)].unique()
-                n_neg = max(0, int(args.dynamic_vocab) - int(pos_cls.numel()))
-                if n_neg > 0:
-                    neg_parts: list[torch.Tensor] = []
-                    n_rem = n_neg
-                    if hard_neg_table is not None and pos_cls.numel() > 0:
-                        n_hard = min(n_rem, max(1, round(n_neg * args.hard_neg_ratio)))
-                        hn_pool = hard_neg_table[pos_cls.cpu()].reshape(-1).long()
-                        hn_pool = hn_pool[~torch.isin(hn_pool, pos_cls)]
-                        if hn_pool.numel() > 0:
-                            perm = torch.randperm(hn_pool.numel())
-                            neg_hard = hn_pool[perm].unique()[:n_hard]
-                            neg_parts.append(neg_hard)
-                            n_rem = max(0, n_rem - int(neg_hard.numel()))
-
-                    core_k = int(args.dynamic_vocab_core)
-                    if n_rem > 0 and 0 < core_k < nc:
-                        # Stratified sampling: 50% core [0, core_k) (e.g. O365) + 50% tail [core_k, nc) (GoldG)
-                        n_core = min(n_rem // 2, core_k)
-                        n_tail = n_rem - n_core
-                        core_pool = torch.randperm(core_k, dtype=torch.long)
-                        if pos_cls.numel() > 0:
-                            core_pool = core_pool[~torch.isin(core_pool, pos_cls)]
-                        neg_parts.append(core_pool[:n_core])
-                        tail_cand = torch.randint(core_k, nc, (n_tail * 2 + 16,), dtype=torch.long)
-                        if pos_cls.numel() > 0:
-                            tail_cand = tail_cand[~torch.isin(tail_cand, pos_cls)]
-                        neg_parts.append(tail_cand.unique()[:n_tail])
-                    elif n_rem > 0:
-                        neg_cand = torch.randint(0, nc, (n_rem * 2 + 16,), dtype=torch.long)
-                        if pos_cls.numel() > 0:
-                            neg_cand = neg_cand[~torch.isin(neg_cand, pos_cls)]
-                        neg_parts.append(neg_cand.unique()[:n_rem])
-                    active_ids = torch.cat([pos_cls] + neg_parts).unique().sort().values
-                else:
-                    active_ids = pos_cls.sort().values
-                if active_ids.numel() == 0:
-                    active_ids = torch.arange(min(int(args.dynamic_vocab), nc), dtype=torch.long)
+                active_ids = sample_dynamic_vocab(
+                    pos_cls=batch["cls"],
+                    nc=nc,
+                    dynamic_vocab=int(args.dynamic_vocab),
+                    hard_neg_table=hard_neg_table,
+                    hard_neg_ratio=float(args.hard_neg_ratio),
+                    rare_neg_probs=rare_neg_probs,
+                    rare_neg_ratio=float(args.rare_neg_ratio),
+                    core_k=int(args.dynamic_vocab_core),
+                )
                 raw_model.model[-1].set_active_classes(active_ids.to(device))
                 batch["active_class_ids"] = active_ids
             else:
