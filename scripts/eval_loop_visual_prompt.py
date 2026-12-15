@@ -357,6 +357,11 @@ def main() -> None:
         "--save-vis-prototypes", type=Path, default=None, help="Optional path to save visual prototypes."
     )
     parser.add_argument("--prompt-modes", type=str, default="visual,hybrid", help="Comma-separated modes to evaluate.")
+    parser.add_argument("--backbone-molora", action="store_true", help="Wrap MobileCLIP2 backbone Stage 3-4 with MoLoRA before loading checkpoint.")
+    parser.add_argument("--molora-rank", type=int, default=8)
+    parser.add_argument("--molora-experts", type=int, default=4)
+    parser.add_argument("--molora-top-k", type=int, default=2)
+    parser.add_argument("--molora-router", type=str, default="linear", choices=["linear", "spatial", "hybrid"])
     parser.add_argument("--save-json", type=Path, default=None)
     parser.add_argument("--imgsz", type=int, default=640)
     parser.add_argument("--batch", type=int, default=32)
@@ -375,6 +380,34 @@ def main() -> None:
 
     sd = {k: v for k, v in sd.items() if not k.startswith("criterion.")}
     model = LoopDetectionModel(args.cfg, nc=train_nc, verbose=False)
+    if args.backbone_molora or any(".experts." in k or ".router." in k for k in sd if ".backbone." in k):
+        from ultralytics.nn.peft.molora import MoLoRAConfig, get_peft_molora_model
+
+        bb = model.model[0].backbone
+        target_names = [
+            n
+            for n, m in bb.named_modules()
+            if (
+                ("stages_2" in n or "stages_3" in n)
+                and any(tok in n for tok in (".mlp.fc1", ".mlp.fc2"))
+                and isinstance(m, torch.nn.Conv2d)
+                and m.groups == 1
+            )
+        ]
+        lora_a_keys = [k for k in sd if ".backbone." in k and ".experts.0.lora_A.weight" in k]
+        inferred_rank = int(sd[lora_a_keys[0]].shape[0]) if lora_a_keys else int(args.molora_rank)
+        expert_idxs = [int(k.split(".experts.")[1].split(".")[0]) for k in sd if ".backbone." in k and ".experts." in k]
+        inferred_experts = (max(expert_idxs) + 1) if expert_idxs else int(args.molora_experts)
+        molora_cfg = MoLoRAConfig(
+            r=inferred_rank,
+            alpha=float(inferred_rank * 2),
+            num_experts=inferred_experts,
+            top_k=min(int(args.molora_top_k), inferred_experts),
+            router_type=str(args.molora_router),
+            target_modules=target_names,
+            balance_loss_coef=0.01,
+        )
+        get_peft_molora_model(bb, molora_cfg)
     missing, unexpected = model.load_state_dict(sd, strict=False)
     allowed_zero_init = (".fb_convs.", ".fb_sem_proj.", ".fb_sem_convs.", ".alpha_geo.", ".text_adapter")
     bad_missing = [k for k in missing if not any(tag in k for tag in allowed_zero_init)]
