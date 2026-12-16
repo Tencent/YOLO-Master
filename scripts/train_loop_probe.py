@@ -648,9 +648,11 @@ def main() -> None:
         val_loader = build_dataloader(val_dataset, batch=per_gpu_batch, workers=args.workers, shuffle=False, rank=-1)
 
     model = LoopDetectionModel(args.cfg, nc=nc, verbose=is_main, obj_neg_mode=args.obj_neg_mode).to(device)
+    loaded_ckpt_sd: dict[str, torch.Tensor] | None = None
     if args.weights:
         ckpt = torch.load(args.weights, map_location="cpu", weights_only=False)
         sd = ckpt.get("ema") or ckpt.get("model") or ckpt
+        loaded_ckpt_sd = sd
         cur_sd = model.state_dict()
         filtered = {k: v for k, v in sd.items() if k in cur_sd and cur_sd[k].shape == v.shape}
         missing, _unexpected = model.load_state_dict(filtered, strict=False)
@@ -735,6 +737,25 @@ def main() -> None:
             balance_loss_coef=0.01,
         )
         get_peft_molora_model(bb, molora_cfg)
+        model.to(device)
+        if loaded_ckpt_sd is not None and any(
+            ".experts." in k or ".router." in k for k in loaded_ckpt_sd if ".backbone." in k
+        ):
+            cur_sd_m = model.state_dict()
+            molora_filtered = {
+                k: v
+                for k, v in loaded_ckpt_sd.items()
+                if ".backbone." in k
+                and any(tok in k for tok in (".base_layer.", ".experts.", ".router.", "._step_count", "._usage_ema"))
+                and k in cur_sd_m
+                and cur_sd_m[k].shape == v.shape
+            }
+            model.load_state_dict(molora_filtered, strict=False)
+            if is_main:
+                print(
+                    f"[YOLO-PEFT MoLoRA] Restored {len(molora_filtered)} MoLoRA backbone/adapter/router tensors "
+                    f"from {args.weights}."
+                )
         n_spatial_unfrozen = 0
         if args.molora_mode == "semantic_only":
             # Re-unfreeze spatial localization layers (Stage 1-2 P2/P3 + spatial downsample/local token_mixer)
@@ -765,6 +786,7 @@ def main() -> None:
                 f"Spatial tensors unfrozen: {n_spatial_unfrozen} | "
                 f"Backbone trainable: {bb_train:.2f}M / {bb_total:.2f}M | Neck+Loop+Head trainable: {head_train:.2f}M"
             )
+    loaded_ckpt_sd = None
 
     # Optional frozen Top-Down Family Teacher (e.g. Ultra/XLarge -> M/S/N) on shared 512-d hypersphere
     family_teacher: LoopDetectionModel | None = None
