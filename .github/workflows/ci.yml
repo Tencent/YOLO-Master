@@ -174,14 +174,25 @@ jobs:
           python -m pytest -q tests/test_default_config_integrity.py tests/test_master_model_configs.py --tb=long
           python -m pytest -q tests/test_molora_dtype.py tests/test_molora_backend_roundtrip.py \
             tests/test_molora_merge_semantics.py tests/test_adapter_backend_contract.py --tb=long
-      - name: Run routing, adaptation, and orchestration contracts
+      - name: Run routing, adaptation, and orchestration contracts on latest PyTorch
         run: |
           python -m pytest -q tests/test_mixture_routing_contract.py tests/test_moe_router_boundaries.py \
             tests/test_molora_vpeft_integration.py tests/test_vpeft_capacity_guard.py \
             tests/test_foundation_cache_training.py tests/test_agent_pipeline.py \
             tests/test_agent_async_jobs.py tests/test_agent_experiment_manifest.py \
             tests/test_agent_export_artifacts.py \
-            tests/test_test_artifact_isolation.py tests/test_ci_summary.py --tb=long
+            tests/test_test_artifact_isolation.py tests/test_ci_summary.py \
+            -k 'not (test_mixture_routing_contract and torchscript)' --tb=long
+      - name: Validate legacy TorchScript routing contracts
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          # PyTorch 2.16 removed torch.jit.trace. Keep the legacy check in its own environment.
+          venv="$RUNNER_TEMP/mixture-torchscript"
+          uv venv --python "$(python -c 'import sys; print(sys.executable)')" "$venv"
+          uv pip install --python "$venv/bin/python" -e ".[dev]" \
+            "torch==2.15.0+cpu" "torchvision==0.29.2+cpu" onnx onnxruntime --torch-backend cpu
+          "$venv/bin/python" -m pytest -q tests/test_mixture_routing_contract.py -k torchscript --tb=long
 
   Tests:
     if: github.event_name == 'pull_request' || github.event_name == 'push'
