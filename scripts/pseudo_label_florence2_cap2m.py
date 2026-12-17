@@ -376,32 +376,50 @@ def _run_snap_stage(args: argparse.Namespace) -> None:
         flush=True,
     )
 
-    # Pass 2: Write clean deduplicated YOLO labels + image symlinks
+    # Pass 2: Write clean deduplicated YOLO labels + 2-char sharded image symlinks + Stage-C sidecar metadata
     img_out = args.out_dir / "openground" / "images"
     lbl_out = args.out_dir / "openground" / "labels"
+    meta_dir = args.out_dir / "stage_b_meta"
     img_out.mkdir(parents=True, exist_ok=True)
     lbl_out.mkdir(parents=True, exist_ok=True)
+    meta_dir.mkdir(parents=True, exist_ok=True)
 
     oi_gt_dir = args.oi_gt_label_dir if (args.oi_gt_label_dir and args.oi_gt_label_dir.exists()) else None
+    o365_gt_dir = args.o365_gt_label_dir if (args.o365_gt_label_dir and args.o365_gt_label_dir.exists()) else None
     E_onto_cpu = onto_embs.numpy()
 
-    def _process_record(rec: dict[str, Any]) -> tuple[str | None, int, int]:
-        img_p = Path(rec["img"])
+    def _find_gt_file(stem: str, img_str: str) -> Path | None:
+        if o365_gt_dir is not None and ("o365" in img_str or stem.startswith("obj365_")):
+            cand = o365_gt_dir / f"{stem}.txt"
+            if cand.exists():
+                return cand
+        if oi_gt_dir is not None:
+            cand_sharded = oi_gt_dir / stem[:2].lower() / f"{stem}.txt"
+            if cand_sharded.exists():
+                return cand_sharded
+            cand_flat = oi_gt_dir / f"{stem}.txt"
+            if cand_flat.exists():
+                return cand_flat
+        return None
+
+    def _process_record(rec: dict[str, Any]) -> tuple[str | None, int, int, dict[str, Any] | None]:
+        img_str = str(rec["img"])
+        img_p = Path(img_str)
         w = float(rec.get("w", 0))
         h = float(rec.get("h", 0))
         if w <= 1.0 or h <= 1.0 or not img_p.exists():
-            return None, 0, 0
+            return None, 0, 0, None
         stem = img_p.stem
+        sub2 = stem[-2:].lower() if stem.startswith("obj365_") else stem[:2].lower()
 
-        # Load existing human-verified OpenImages GT if available (always kept untouched!)
+        # Load existing human-verified GT (O365v1 or full 1.67M OpenImages V7) — always kept 100% untouched!
         gt_boxes: list[tuple[int, float, float, float, float]] = []
-        if oi_gt_dir is not None:
-            gt_file = oi_gt_dir / f"{stem}.txt"
-            if gt_file.exists():
-                for line in gt_file.read_text(encoding="utf-8").splitlines():
-                    ps = line.strip().split()
-                    if len(ps) >= 5:
-                        gt_boxes.append((int(float(ps[0])), float(ps[1]), float(ps[2]), float(ps[3]), float(ps[4])))
+        gt_file = _find_gt_file(stem, img_str)
+        if gt_file is not None:
+            for line in gt_file.read_text(encoding="utf-8").splitlines():
+                ps = line.strip().split()
+                if len(ps) >= 5:
+                    gt_boxes.append((int(float(ps[0])), float(ps[1]), float(ps[2]), float(ps[3]), float(ps[4])))
 
         gt_xyxy = (
             np.array(
@@ -432,7 +450,7 @@ def _run_snap_stage(args: argparse.Namespace) -> None:
 
         # Sort by snap cosine score descending and apply class-aware + near-synonym NMS
         cands.sort(key=lambda x: -x[0])
-        kept_pseudo: list[tuple[int, float, float, float, float]] = []
+        kept_pseudo: list[tuple[int, float, float, float, float, float]] = []
         kept_xyxy: list[np.ndarray] = []
         kept_cids: list[int] = []
 
@@ -465,42 +483,69 @@ def _run_snap_stage(args: argparse.Namespace) -> None:
                     continue
             kept_xyxy.append(box_arr)
             kept_cids.append(cid)
-            kept_pseudo.append((cid, (x1 + x2) * 0.5, (y1 + y2) * 0.5, x2 - x1, y2 - y1))
+            kept_pseudo.append((cid, (x1 + x2) * 0.5, (y1 + y2) * 0.5, x2 - x1, y2 - y1, float(score)))
 
-        all_boxes = gt_boxes + kept_pseudo
-        if not all_boxes:
-            return None, 0, 0
+        if not gt_boxes and not kept_pseudo:
+            return None, 0, 0, None
 
-        dst_img = img_out / f"{stem}{img_p.suffix.lower()}"
+        dst_img_dir = img_out / sub2
+        dst_lbl_dir = lbl_out / sub2
+        dst_img_dir.mkdir(parents=True, exist_ok=True)
+        dst_lbl_dir.mkdir(parents=True, exist_ok=True)
+
+        dst_img = dst_img_dir / f"{stem}{img_p.suffix.lower()}"
+        dst_lbl = dst_lbl_dir / f"{stem}.txt"
         if not dst_img.exists() and not dst_img.is_symlink():
-            os.symlink(img_p.resolve(), dst_img)
-        lines = [f"{c} {cx:.6f} {cy:.6f} {nw:.6f} {nh:.6f}" for c, cx, cy, nw, nh in all_boxes]
-        (lbl_out / f"{stem}.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
-        return str(dst_img.absolute()), len(gt_boxes), len(kept_pseudo)
+            try:
+                os.symlink(img_p.resolve(), dst_img)
+            except FileExistsError:
+                pass
+        lines = [f"{c} {cx:.6f} {cy:.6f} {nw:.6f} {nh:.6f}" for c, cx, cy, nw, nh in gt_boxes]
+        lines.extend(f"{c} {cx:.6f} {cy:.6f} {nw:.6f} {nh:.6f}" for c, cx, cy, nw, nh, _ in kept_pseudo)
+        dst_lbl.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-    records: list[dict[str, Any]] = []
-    for sf in shard_files:
-        with sf.open("r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if line:
-                    records.append(json.loads(line))
+        meta_rec = {
+            "img": str(dst_img.absolute()),
+            "lbl": str(dst_lbl.absolute()),
+            "gt": [[c, round(cx, 6), round(cy, 6), round(nw, 6), round(nh, 6)] for c, cx, cy, nw, nh in gt_boxes],
+            "pseudo": [
+                [c, round(cx, 6), round(cy, 6), round(nw, 6), round(nh, 6), round(sc, 4)]
+                for c, cx, cy, nw, nh, sc in kept_pseudo
+            ],
+        }
+        return str(dst_img.absolute()), len(gt_boxes), len(kept_pseudo), meta_rec
 
     train_paths: list[str] = []
     n_gt_tot, n_pseudo_tot = 0, 0
-    with ThreadPoolExecutor(max_workers=args.workers) as pool:
-        for p, ng, nps in pool.map(_process_record, records):
-            if p is not None:
-                train_paths.append(p)
-                n_gt_tot += ng
-                n_pseudo_tot += nps
+    meta_jsonl = meta_dir / "records.jsonl"
+    # Stream shard by shard to keep peak RAM low even at 2.34M images!
+    with meta_jsonl.open("w", encoding="utf-8") as mf:
+        for sf in shard_files:
+            shard_recs: list[dict[str, Any]] = []
+            with sf.open("r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if line:
+                        shard_recs.append(json.loads(line))
+            with ThreadPoolExecutor(max_workers=args.workers) as pool:
+                for p, ng, nps, mrec in pool.map(_process_record, shard_recs):
+                    if p is not None and mrec is not None:
+                        train_paths.append(p)
+                        n_gt_tot += ng
+                        n_pseudo_tot += nps
+                        mf.write(json.dumps(mrec) + "\n")
+            print(
+                f"  [Snap] Finished {sf.name}: cumulative imgs={len(train_paths):,}, "
+                f"human_GT={n_gt_tot:,}, pseudo={n_pseudo_tot:,}",
+                flush=True,
+            )
     train_paths.sort()
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    (args.out_dir / "openground_1m7_train.txt").write_text("\n".join(train_paths) + "\n", encoding="utf-8")
+    (args.out_dir / "openground_2m3_train.txt").write_text("\n".join(train_paths) + "\n", encoding="utf-8")
     yaml_lines = [
         f"path: {args.out_dir.resolve()}",
-        "train: openground_1m7_train.txt",
+        "train: openground_2m3_train.txt",
         "val: /comp_robot/home/xu.lin/datasets/o365_v1_yolo/val.txt",
         f"nc: {nc}",
         "names:",
@@ -508,10 +553,10 @@ def _run_snap_stage(args: argparse.Namespace) -> None:
     for idx, name in enumerate(onto_names):
         safe = name.replace("\\", "\\\\").replace('"', '\\"')
         yaml_lines.append(f'  {idx}: "{safe}"')
-    yaml_path = args.out_dir / "openground_1m7.yaml"
+    yaml_path = args.out_dir / "openground_2m3.yaml"
     yaml_path.write_text("\n".join(yaml_lines) + "\n", encoding="utf-8")
     print(
-        f"[OpenGround-1.7M Snap DONE] Exported {len(train_paths):,} images | "
+        f"[OpenGround-2.3M Snap DONE] Exported {len(train_paths):,} images | "
         f"human_GT={n_gt_tot:,} + florence2_pseudo={n_pseudo_tot:,} "
         f"({(n_gt_tot + n_pseudo_tot) / max(len(train_paths), 1):.2f} boxes/img) -> {yaml_path}",
         flush=True,
@@ -520,16 +565,17 @@ def _run_snap_stage(args: argparse.Namespace) -> None:
 
 def main() -> None:
     """CLI entrypoint."""
-    parser = argparse.ArgumentParser(description="Local Cap2M: Ontology-Controlled Florence-2-large Pseudo-Labeling Engine.")
+    parser = argparse.ArgumentParser(description="OpenGround-2.3M: Ontology-Controlled Florence-2-large Pseudo-Labeling Engine.")
     parser.add_argument("--stage", type=str, required=True, choices=["extract", "snap"])
     parser.add_argument("--florence-ckpt", type=str, default="/comp_robot/home/xu.lin/ckpts/Florence-2-large")
-    parser.add_argument("--img-list", type=Path, default=None, help="Optional txt file with one image path per line.")
+    parser.add_argument("--img-list", type=Path, default=Path("/comp_robot/home/xu.lin/datasets/openground_2m3/openground_2m3_images.txt"))
     parser.add_argument("--img-root", type=Path, default=Path("/comp_robot/home/xu.lin/public_data/openimages_v7/images"))
-    parser.add_argument("--raw-dir", type=Path, default=Path("/comp_robot/home/xu.lin/datasets/openground_1m7/raw_florence2"))
-    parser.add_argument("--out-dir", type=Path, default=Path("/comp_robot/home/xu.lin/datasets/openground_1m7"))
+    parser.add_argument("--raw-dir", type=Path, default=Path("/comp_robot/home/xu.lin/datasets/openground_2m3/raw_florence2"))
+    parser.add_argument("--out-dir", type=Path, default=Path("/comp_robot/home/xu.lin/datasets/openground_2m3"))
     parser.add_argument("--ontology-proto", type=Path, default=Path("/comp_robot/home/xu.lin/datasets/clip_prototypes/super_ontology_20k_mclip2b.pt"))
     parser.add_argument("--ts-model", type=str, default="/comp_robot/home/xu.lin/workspaces/YOLO-Master/mobileclip2_b.ts")
-    parser.add_argument("--oi-gt-label-dir", type=Path, default=Path("/comp_robot/home/xu.lin/datasets/o365_goldg_oi_joint/openimages/labels/train"))
+    parser.add_argument("--oi-gt-label-dir", type=Path, default=Path("/comp_robot/home/xu.lin/datasets/openground_2m3/oi_full_gt_labels"))
+    parser.add_argument("--o365-gt-label-dir", type=Path, default=Path("/vepfs_comp_robot/comp_robot/home/xu.lin/datasets/o365_v1_yolo/labels/train"))
     parser.add_argument("--num-shards", type=int, default=8)
     parser.add_argument("--shard-id", type=int, default=0)
     parser.add_argument("--batch-size", type=int, default=24)
