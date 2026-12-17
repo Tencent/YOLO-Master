@@ -172,10 +172,23 @@ def _run_extract_stage(args: argparse.Namespace) -> None:
     model = AutoModelForCausalLM.from_pretrained(
         args.florence_ckpt,
         trust_remote_code=True,
-        torch_dtype=dtype,
+        dtype=dtype,
         attn_implementation="eager",
     ).to(device)
     model.eval()
+    # Compatibility shim for transformers >= 4.49 DynamicCache (enables 5.7x faster use_cache=True decoding)
+    _orig_prep = model.language_model.prepare_inputs_for_generation
+
+    def _patched_prep(decoder_input_ids: Any, past_key_values: Any = None, *p_args: Any, **p_kwargs: Any) -> Any:
+        if (
+            past_key_values is not None
+            and hasattr(past_key_values, "get_seq_length")
+            and past_key_values.get_seq_length() == 0
+        ):
+            past_key_values = None
+        return _orig_prep(decoder_input_ids, past_key_values=past_key_values, *p_args, **p_kwargs)
+
+    model.language_model.prepare_inputs_for_generation = _patched_prep
 
     class _ImgDataset(Dataset):
         def __init__(self, paths: list[str]) -> None:
@@ -235,7 +248,7 @@ def _run_extract_stage(args: argparse.Namespace) -> None:
                         max_new_tokens=args.max_new_tokens,
                         num_beams=1,
                         do_sample=False,
-                        use_cache=False,
+                        use_cache=True,
                     )
                 decoded = processor.batch_decode(gen_ids, skip_special_tokens=False)
                 for i, (txt, (w, h)) in enumerate(zip(decoded, b_wh)):
@@ -364,8 +377,8 @@ def _run_snap_stage(args: argparse.Namespace) -> None:
     )
 
     # Pass 2: Write clean deduplicated YOLO labels + image symlinks
-    img_out = args.out_dir / "cap2m" / "images"
-    lbl_out = args.out_dir / "cap2m" / "labels"
+    img_out = args.out_dir / "openground" / "images"
+    lbl_out = args.out_dir / "openground" / "labels"
     img_out.mkdir(parents=True, exist_ok=True)
     lbl_out.mkdir(parents=True, exist_ok=True)
 
@@ -484,10 +497,10 @@ def _run_snap_stage(args: argparse.Namespace) -> None:
     train_paths.sort()
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    (args.out_dir / "cap2m_train.txt").write_text("\n".join(train_paths) + "\n", encoding="utf-8")
+    (args.out_dir / "openground_1m7_train.txt").write_text("\n".join(train_paths) + "\n", encoding="utf-8")
     yaml_lines = [
         f"path: {args.out_dir.resolve()}",
-        "train: cap2m_train.txt",
+        "train: openground_1m7_train.txt",
         "val: /comp_robot/home/xu.lin/datasets/o365_v1_yolo/val.txt",
         f"nc: {nc}",
         "names:",
@@ -495,10 +508,10 @@ def _run_snap_stage(args: argparse.Namespace) -> None:
     for idx, name in enumerate(onto_names):
         safe = name.replace("\\", "\\\\").replace('"', '\\"')
         yaml_lines.append(f'  {idx}: "{safe}"')
-    yaml_path = args.out_dir / "local_cap2m.yaml"
+    yaml_path = args.out_dir / "openground_1m7.yaml"
     yaml_path.write_text("\n".join(yaml_lines) + "\n", encoding="utf-8")
     print(
-        f"[Cap2M-Snap DONE] Exported {len(train_paths):,} images | "
+        f"[OpenGround-1.7M Snap DONE] Exported {len(train_paths):,} images | "
         f"human_GT={n_gt_tot:,} + florence2_pseudo={n_pseudo_tot:,} "
         f"({(n_gt_tot + n_pseudo_tot) / max(len(train_paths), 1):.2f} boxes/img) -> {yaml_path}",
         flush=True,
@@ -512,15 +525,15 @@ def main() -> None:
     parser.add_argument("--florence-ckpt", type=str, default="/comp_robot/home/xu.lin/ckpts/Florence-2-large")
     parser.add_argument("--img-list", type=Path, default=None, help="Optional txt file with one image path per line.")
     parser.add_argument("--img-root", type=Path, default=Path("/comp_robot/home/xu.lin/public_data/openimages_v7/images"))
-    parser.add_argument("--raw-dir", type=Path, default=Path("/comp_robot/home/xu.lin/datasets/local_cap2m/raw_florence2"))
-    parser.add_argument("--out-dir", type=Path, default=Path("/comp_robot/home/xu.lin/datasets/local_cap2m"))
+    parser.add_argument("--raw-dir", type=Path, default=Path("/comp_robot/home/xu.lin/datasets/openground_1m7/raw_florence2"))
+    parser.add_argument("--out-dir", type=Path, default=Path("/comp_robot/home/xu.lin/datasets/openground_1m7"))
     parser.add_argument("--ontology-proto", type=Path, default=Path("/comp_robot/home/xu.lin/datasets/clip_prototypes/super_ontology_20k_mclip2b.pt"))
     parser.add_argument("--ts-model", type=str, default="/comp_robot/home/xu.lin/workspaces/YOLO-Master/mobileclip2_b.ts")
     parser.add_argument("--oi-gt-label-dir", type=Path, default=Path("/comp_robot/home/xu.lin/datasets/o365_goldg_oi_joint/openimages/labels/train"))
     parser.add_argument("--num-shards", type=int, default=8)
     parser.add_argument("--shard-id", type=int, default=0)
-    parser.add_argument("--batch-size", type=int, default=16)
-    parser.add_argument("--max-new-tokens", type=int, default=256)
+    parser.add_argument("--batch-size", type=int, default=24)
+    parser.add_argument("--max-new-tokens", type=int, default=192)
     parser.add_argument("--also-od", action="store_true", help="Also run <OD> task in addition to <DENSE_REGION_CAPTION>.")
     parser.add_argument("--max-images", type=int, default=0, help="Optional global image limit (0 = all 1.74M images).")
     parser.add_argument("--snap-thr", type=float, default=0.88, help="Min MobileCLIP2-B cosine similarity to keep a snapped pseudo-box.")
