@@ -847,6 +847,236 @@ class LoopDetectionModel(DetectionModel):
             y.append(x if m.i in self.save else None)
         return x
 
+    def attach_vl_loop(
+        self,
+        text_dim: int = 512,
+        num_heads: int = 4,
+        rec_dim: int = 128,
+        use_obj_prior: bool = True,
+    ):
+        """Attach a pluggable Mode C ``VLLoopModule`` for real-time Recurrent-REC.
+
+        Mode A (Open-Set) and Mode B (Open-Vocab) forward paths (``model(x)``) do not touch
+        ``self.vl_loop`` and therefore incur zero extra latency or precision change.
+        """
+        from ultralytics.nn.modules.vl_loop import VLLoopModule
+
+        loop_block = self.get_loop_block()
+        head = self.model[-1]
+        if loop_block is None or not isinstance(head, OpenCodaHead):
+            raise RuntimeError("attach_vl_loop requires a SharedLoopBlock/UnsharedLoopBlock and OpenCodaHead.")
+
+        ref_param = next(loop_block.parameters())
+        vl_mod = VLLoopModule(
+            channels=int(loop_block.channels),
+            text_dim=int(text_dim),
+            num_heads=int(num_heads),
+            max_steps=int(getattr(loop_block, "max_steps", 3)),
+            num_levels=int(head.nl),
+            rec_dim=int(rec_dim),
+            use_obj_prior=bool(use_obj_prior),
+        ).to(device=ref_param.device, dtype=ref_param.dtype)
+        self.vl_loop = vl_mod
+        return vl_mod
+
+    def freeze_ovd_base_for_rec(self, unfreeze_box_head: bool = False) -> tuple[int, int]:
+        """Freeze the Zero-Shot OVD base (``self.model``) and enable gradients only on Mode C ``self.vl_loop``.
+
+        Args:
+            unfreeze_box_head (bool): If True, also unfreeze ``OpenCodaHead.cv_box`` for box adaptation.
+
+        Returns:
+            (tuple[int, int]): ``(trainable_param_count, frozen_param_count)``.
+        """
+        vl_mod = getattr(self, "vl_loop", None)
+        if vl_mod is None:
+            raise RuntimeError("Call attach_vl_loop(...) before freeze_ovd_base_for_rec().")
+
+        for p in self.model.parameters():
+            p.requires_grad = False
+        if unfreeze_box_head:
+            head = self.model[-1]
+            if isinstance(head, OpenCodaHead):
+                for p in head.cv_box.parameters():
+                    p.requires_grad = True
+        for p in vl_mod.parameters():
+            p.requires_grad = True
+
+        # Keep frozen OVD BatchNorm statistics completely intact
+        self.model.eval()
+        vl_mod.train()
+
+        n_train = sum(p.numel() for p in self.parameters() if p.requires_grad)
+        n_frozen = sum(p.numel() for p in self.parameters() if not p.requires_grad)
+        return n_train, n_frozen
+
+    def forward_rec(
+        self,
+        x: torch.Tensor,
+        text_tokens: torch.Tensor,
+        text_mask: torch.Tensor | None = None,
+        text_pooled: torch.Tensor | None = None,
+        num_steps: int | None = None,
+    ) -> dict[str, object]:
+        """Execute Mode C Recurrent Referring Expression Comprehension (VL-Loop).
+
+        Runs the frozen OVD Prelude once, then interleaves ``SharedLoopBlock`` recurrent
+        refinement with ``VLLoopAdapter`` bidirectional Vision<->Language cross-attention
+        (with explicit 2D spatial coordinates and closed-loop referring feedback) over
+        ``K`` steps.
+
+        Args:
+            x (torch.Tensor): Input image batch ``[B, 3, H, W]``.
+            text_tokens (torch.Tensor): Token-level referring embeddings ``[B, L, text_dim]``.
+            text_mask (torch.Tensor | None): Valid token mask ``[B, L]`` (``True`` = valid).
+            text_pooled (torch.Tensor | None): Optional global pooled phrase embedding ``[B, text_dim]``.
+            num_steps (int | None): Optional step count override (defaults to ``loop_block.num_steps``).
+
+        Returns:
+            (dict[str, object]): Per-step REC predictions, ``exist_logit``, ``exist_prob``,
+                ``rec_drift``, plus decoded ``dbox`` and ``rec_prob`` in eval mode.
+        """
+        vl_mod = getattr(self, "vl_loop", None)
+        if vl_mod is None:
+            raise RuntimeError("Mode C forward_rec requires attach_vl_loop(...) first.")
+        loop_block = self.get_loop_block()
+        head = self.model[-1]
+        if loop_block is None or not isinstance(head, OpenCodaHead):
+            raise RuntimeError("forward_rec requires SharedLoopBlock/UnsharedLoopBlock and OpenCodaHead.")
+
+        # 1. Run Prelude up to loop_block (no_grad when Prelude is frozen for speed/VRAM savings)
+        prelude_modules = []
+        loop_idx = -1
+        for idx, m in enumerate(self.model):
+            if m is loop_block:
+                loop_idx = idx
+                break
+            prelude_modules.append(m)
+        if loop_idx < 0:
+            raise RuntimeError("Could not locate loop_block inside self.model.")
+
+        prelude_frozen = not any(p.requires_grad for m in prelude_modules for p in m.parameters())
+        y: list = []
+        feat_x = x
+        if prelude_frozen:
+            with torch.no_grad():
+                for m in prelude_modules:
+                    if m.f != -1:
+                        feat_x = y[m.f] if isinstance(m.f, int) else [feat_x if j == -1 else y[j] for j in m.f]
+                    feat_x = m(feat_x)
+                    y.append(feat_x if m.i in self.save else None)
+                raw_feats = [feat_x if j == -1 else y[j] for j in loop_block.f] if isinstance(loop_block.f, list) else feat_x
+                f0 = loop_block.prepare_anchors(raw_feats)
+        else:
+            for m in prelude_modules:
+                if m.f != -1:
+                    feat_x = y[m.f] if isinstance(m.f, int) else [feat_x if j == -1 else y[j] for j in m.f]
+                feat_x = m(feat_x)
+                y.append(feat_x if m.i in self.save else None)
+            raw_feats = [feat_x if j == -1 else y[j] for j in loop_block.f] if isinstance(loop_block.f, list) else feat_x
+            f0 = loop_block.prepare_anchors(raw_feats)
+
+        # 2. Contextualize token-level referring text sequence
+        t_mem, t_global, mask = vl_mod.adapter.encode_text_memory(
+            text_tokens=text_tokens,
+            text_mask=text_mask,
+            text_pooled=text_pooled,
+        )
+
+        # 3. Recurrent Vision-Language Loop (Visual Chain-of-Thought)
+        k_steps = int(loop_block.num_steps if num_steps is None else max(1, int(num_steps)))
+        use_v2_fb = bool(getattr(loop_block, "use_feedback", False))
+        use_sem_fb = bool(use_v2_fb and getattr(loop_block, "fb_sem_convs", None) is not None)
+        is_rec_train = bool(vl_mod.training)
+
+        h_curr = f0
+        fb_maps: list[torch.Tensor] | None = None
+        sem_fb_maps: list[torch.Tensor] | None = None
+        rec_fb_maps: list[torch.Tensor] | None = None
+        steps_pred: list[dict[str, torch.Tensor]] = []
+
+        for step in range(k_steps):
+            if isinstance(loop_block, SharedLoopBlock):
+                h_loop = loop_block.forward_step(h_curr, f0, step=step, feedback=fb_maps, sem_feedback=sem_fb_maps)
+            else:
+                step_idx = min(step, len(loop_block.step_blocks) - 1)
+                h_loop = loop_block.step_blocks[step_idx].forward_step(h_curr, f0, step=0)
+
+            h_vl, t_mem, t_global = vl_mod.adapter.step_fuse(
+                feats=h_loop,
+                t_mem=t_mem,
+                text_mask=mask,
+                step=step,
+                rec_feedback=rec_fb_maps,
+                text_pooled=text_pooled,
+            )
+
+            # Frozen OVD objectness/semantics provide foreground prior and V2/V3 feedback
+            sem_obj_t = head.forward_sem_obj(h_vl)
+            rec_t = vl_mod.readout.forward_step(h_vl, t_global, obj_logits=sem_obj_t["obj_logits"])
+            need_box = is_rec_train or (step == k_steps - 1)
+            box_dist = head.forward_box(h_vl, f0=f0)["box_dist"] if need_box else None
+
+            step_entry: dict[str, object] = {
+                "feats": h_vl,
+                "rec_logits": rec_t["rec_logits"],
+                "rec_prob": rec_t["rec_prob"],
+                "rec_emb": rec_t["rec_emb"],
+                "query_emb": rec_t["query_emb"],
+                "obj_logits": sem_obj_t["obj_logits"],
+                "obj": sem_obj_t["obj"],
+            }
+            if box_dist is not None:
+                step_entry["box_dist"] = box_dist
+            steps_pred.append(step_entry)
+
+            if step < k_steps - 1:
+                rec_fb_maps = vl_mod.adapter.build_rec_feedback_maps(rec_t["rec_logits"], sem_obj_t["obj"], h_vl)
+                if use_v2_fb:
+                    cal_tau = getattr(head, "_calibrated_eff_tau", None)
+                    eff_tau = cal_tau if cal_tau is not None else head.tau
+                    fb_maps = self._build_feedback_maps(sem_obj_t, h_vl, eff_tau)
+                    if use_sem_fb:
+                        fb_protos = head.get_normalized_prototypes()
+                        sem_fb_maps = loop_block.build_sem_feedback_maps(
+                            sem_obj=sem_obj_t,
+                            feats=h_vl,
+                            protos=fb_protos,
+                            tau=eff_tau,
+                            text_proj=head.text_proj,
+                        )
+            h_curr = h_vl
+
+        first_step = steps_pred[0]
+        last_step = steps_pred[-1]
+        exist_logit = vl_mod.readout.forward_existence(
+            rec_logits_last=last_step["rec_logits"],
+            rec_emb_last=last_step["rec_emb"],
+            query_emb=last_step["query_emb"],
+            rec_logits_first=first_step["rec_logits"] if k_steps >= 2 else None,
+            obj_last=last_step["obj"],
+        )
+        exist_prob = torch.sigmoid(exist_logit.float()).to(dtype=exist_logit.dtype)
+        rec_drift = (last_step["rec_prob"].float() - first_step["rec_prob"].float()).abs()
+
+        out: dict[str, object] = {
+            "mode": "rec",
+            "feats": last_step["feats"],
+            "f0": f0,
+            "steps": steps_pred,
+            "rec_logits": last_step["rec_logits"],
+            "rec_prob": last_step["rec_prob"],
+            "rec_logits_first": first_step["rec_logits"],
+            "rec_drift": rec_drift,
+            "exist_logit": exist_logit,
+            "exist_prob": exist_prob,
+            "t_global": t_global,
+            "tau_rec": vl_mod.readout.tau,
+        }
+        if not is_rec_train:
+            out["dbox"] = head.decode_boxes(last_step["box_dist"], last_step["feats"])
+        return out
+
 
 class OBBModel(DetectionModel):
     """YOLO Oriented Bounding Box (OBB) model.
