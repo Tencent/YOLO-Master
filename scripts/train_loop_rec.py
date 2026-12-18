@@ -25,6 +25,7 @@ import os
 import random
 import time
 from contextlib import nullcontext
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -370,16 +371,17 @@ def evaluate_rec(
     exist_thr: float = 0.50,
     num_steps: int | None = None,
     use_amp: bool = True,
+    is_ddp: bool = False,
 ) -> dict[str, Any]:
-    """Evaluate Mode C Recurrent-REC globally and per source subset (RefCOCO/+/g, G-RefCOCO, HumanRef-CoT)."""
+    """Evaluate Mode C Recurrent-REC globally and per source subset (supports 8-GPU DDP parallel eval)."""
     raw = model.module if isinstance(model, DDP) else model
     was_vl_train = bool(raw.vl_loop.training)
     raw.eval()
 
-    pred_single_all: list[torch.Tensor] = []
-    pred_multi_all: list[torch.Tensor] = []
-    gt_boxes_all: list[torch.Tensor] = []
-    sources_all: list[str] = []
+    pred_single_local: list[torch.Tensor] = []
+    pred_multi_local: list[torch.Tensor] = []
+    gt_boxes_local: list[torch.Tensor] = []
+    sources_local: list[str] = []
     amp_ctx = (
         torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16)
         if (use_amp and device.type == "cuda")
@@ -407,13 +409,44 @@ def evaluate_rec(
             exist_thr=exist_thr,
         )
         for (ps, _), (pm, _), gb, src in zip(dec_s, dec_m, batch["gt_xyxy_px"], batch["sources"]):
-            pred_single_all.append(ps.cpu())
-            pred_multi_all.append(pm.cpu())
-            gt_boxes_all.append(gb.cpu())
-            sources_all.append(str(src))
+            pred_single_local.append(ps.cpu())
+            pred_multi_local.append(pm.cpu())
+            gt_boxes_local.append(gb.cpu())
+            sources_local.append(str(src))
 
     if was_vl_train:
         raw.vl_loop.train()
+
+    if is_ddp and dist.is_initialized():
+        world_size = dist.get_world_size()
+        rank = dist.get_rank()
+        local_payload = [
+            (ps.tolist(), pm.tolist(), gb.tolist(), src)
+            for ps, pm, gb, src in zip(pred_single_local, pred_multi_local, gt_boxes_local, sources_local)
+        ]
+        gathered: list[Any] = [None for _ in range(world_size)]
+        dist.all_gather_object(gathered, local_payload)
+        if rank != 0:
+            return {}
+        n_exact = len(loader.dataset)
+        pred_single_all: list[torch.Tensor] = []
+        pred_multi_all: list[torch.Tensor] = []
+        gt_boxes_all: list[torch.Tensor] = []
+        sources_all: list[str] = []
+        max_shard = max(len(g) for g in gathered)
+        for j in range(max_shard):
+            for r_idx in range(world_size):
+                if j < len(gathered[r_idx]) and len(gt_boxes_all) < n_exact:
+                    ps_l, pm_l, gb_l, src = gathered[r_idx][j]
+                    pred_single_all.append(torch.tensor(ps_l, dtype=torch.float32).reshape(-1, 4))
+                    pred_multi_all.append(torch.tensor(pm_l, dtype=torch.float32).reshape(-1, 4))
+                    gt_boxes_all.append(torch.tensor(gb_l, dtype=torch.float32).reshape(-1, 4))
+                    sources_all.append(src)
+    else:
+        pred_single_all = pred_single_local
+        pred_multi_all = pred_multi_local
+        gt_boxes_all = gt_boxes_local
+        sources_all = sources_local
 
     main_preds = pred_multi_all if eval_mode == "multi" else pred_single_all
     metrics: dict[str, Any] = compute_rec_metrics(main_preds, gt_boxes_all, iou_thr=0.5)
@@ -491,7 +524,7 @@ def main() -> None:
     local_rank = int(os.environ.get("LOCAL_RANK", "-1"))
     is_ddp = local_rank >= 0
     if is_ddp:
-        dist.init_process_group(backend="nccl")
+        dist.init_process_group(backend="nccl", timeout=timedelta(minutes=60))
         torch.cuda.set_device(local_rank)
         device = torch.device(f"cuda:{local_rank}")
         rank = dist.get_rank()
@@ -532,10 +565,12 @@ def main() -> None:
     )
 
     val_ds = RECJsonlDataset(args.val_manifest, imgsz=args.imgsz, augment=False)
+    val_sampler = DistributedSampler(val_ds, shuffle=False, drop_last=False) if is_ddp else None
     val_loader = DataLoader(
         val_ds,
         batch_size=args.batch * 2,
         shuffle=False,
+        sampler=val_sampler,
         num_workers=args.workers,
         pin_memory=(device.type == "cuda"),
         collate_fn=rec_collate_fn,
@@ -543,9 +578,16 @@ def main() -> None:
 
     if args.eval_only:
         metrics = evaluate_rec(
-            model, val_loader, text_encoder, device=device, eval_mode=args.eval_mode, num_steps=args.steps
+            model,
+            val_loader,
+            text_encoder,
+            device=device,
+            eval_mode=args.eval_mode,
+            num_steps=args.steps,
+            is_ddp=is_ddp,
         )
-        log(f"[ModeC-REC Eval] {json.dumps(metrics, indent=2)}")
+        if rank == 0:
+            log(f"[ModeC-REC Eval] {json.dumps(metrics, indent=2)}")
         if is_ddp:
             dist.destroy_process_group()
         return
@@ -582,7 +624,7 @@ def main() -> None:
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
     rec_wrapper: torch.nn.Module = _RECForwardWrapper(model)
     ddp_runner: torch.nn.Module = (
-        DDP(rec_wrapper, device_ids=[local_rank], find_unused_parameters=True) if is_ddp else rec_wrapper
+        DDP(rec_wrapper, device_ids=[local_rank], find_unused_parameters=False) if is_ddp else rec_wrapper
     )
     amp_ctx = torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16) if device.type == "cuda" else nullcontext()
 
@@ -620,10 +662,29 @@ def main() -> None:
                     f"box={avg[0]:.3f} rec={avg[1]:.3f} dfl={avg[2]:.3f} exist={avg[3]:.3f} mono={avg[4]:.3f}"
                 )
 
+        # Save checkpoint BEFORE eval so weights are always safe on disk
         if rank == 0:
-            metrics = evaluate_rec(
-                model, val_loader, text_encoder, device=device, eval_mode=args.eval_mode, num_steps=args.steps
-            )
+            ckpt_payload = {
+                "epoch": epoch,
+                "vl_loop": model.vl_loop.state_dict(),
+                "text_dim": text_dim,
+                "num_heads": args.num_heads,
+                "rec_dim": args.rec_dim,
+                "ovd_base_weights": str(args.weights),
+            }
+            torch.save(ckpt_payload, args.save_dir / f"vl_loop_e{epoch:02d}.pt")
+
+        # 8-GPU parallel distributed evaluation (~80s instead of 11 min single-GPU!)
+        metrics = evaluate_rec(
+            model,
+            val_loader,
+            text_encoder,
+            device=device,
+            eval_mode=args.eval_mode,
+            num_steps=args.steps,
+            is_ddp=is_ddp,
+        )
+        if rank == 0:
             score = metrics["pr_f1_1"] if args.eval_mode == "multi" else metrics["acc_at_05"]
             log(
                 f"[E{epoch:02d} VAL] Acc@0.5={metrics['acc_at_05'] * 100:.2f}% | "
@@ -636,15 +697,7 @@ def main() -> None:
                     f"Pr(F1=1)={s_m['pr_f1_1'] * 100:.2f}% | mIoU={s_m['mean_iou'] * 100:.2f}% "
                     f"(n={int(s_m['n_samples'])})"
                 )
-            ckpt_payload = {
-                "epoch": epoch,
-                "vl_loop": model.vl_loop.state_dict(),
-                "text_dim": text_dim,
-                "num_heads": args.num_heads,
-                "rec_dim": args.rec_dim,
-                "metrics": metrics,
-                "ovd_base_weights": str(args.weights),
-            }
+            ckpt_payload["metrics"] = metrics
             torch.save(ckpt_payload, args.save_dir / f"vl_loop_e{epoch:02d}.pt")
             if score > best_score:
                 best_score = score
