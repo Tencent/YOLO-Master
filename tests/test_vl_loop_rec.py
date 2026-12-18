@@ -355,3 +355,27 @@ def test_rec_dataset_hflip_direction_swap_and_hard_neg_injection() -> None:
     assert neg_batch["batch_idx"].shape[0] == 0
     for orig, swapped in zip(batch["expressions"], neg_batch["expressions"]):
         assert orig != swapped
+
+
+def test_cached_token_encoder_eviction_never_drops_in_batch_hits() -> None:
+    """Cache eviction must happen before missing-lookup so in-batch hits never raise KeyError."""
+    from scripts.train_loop_rec import CachedTokenEncoder
+
+    enc = CLIPTokenTextEncoder(vocab_size=256, context_length=8, width=32, layers=1, heads=2, output_dim=32)
+    cached = CachedTokenEncoder.__new__(CachedTokenEncoder)
+    cached._tokenize = lambda texts, truncate=True: torch.tensor(
+        [[10, (abs(hash(t)) % 200) + 11, 255, 0, 0, 0, 0, 0] for t in texts], dtype=torch.long
+    )
+    cached.encoder = enc.eval()
+    cached.device = torch.device("cpu")
+    cached.max_cache = 3
+    cached._cache = {}
+
+    # Fill cache to capacity (3 entries)
+    t1, m1, p1 = cached.encode_batch(["a", "b", "c"])
+    assert t1.shape[0] == 3 and m1.shape[0] == 3 and p1.shape[0] == 3
+
+    # Mix an existing hit ("a") with new entries ("d", "e") that trigger cache eviction
+    t2, m2, p2 = cached.encode_batch(["a", "d", "e"])
+    assert t2.shape[0] == 3 and m2.shape[0] == 3 and p2.shape[0] == 3
+    assert set(cached._cache.keys()) == {"a", "d", "e"}

@@ -253,7 +253,7 @@ def inject_hard_negative_expressions(
 class CachedTokenEncoder:
     """Wrapper around ``CLIPTokenTextEncoder`` + CLIP tokenizer with LRU/dict caching."""
 
-    def __init__(self, encoder: CLIPTokenTextEncoder, device: torch.device, max_cache: int = 200_000) -> None:
+    def __init__(self, encoder: CLIPTokenTextEncoder, device: torch.device, max_cache: int = 500_000) -> None:
         """Initialize cached token encoder on ``device``."""
         import clip
 
@@ -266,6 +266,9 @@ class CachedTokenEncoder:
     @torch.no_grad()
     def encode_batch(self, expressions: list[str]) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Encode a list of referring strings to ``(tokens [B, L, D], mask [B, L], pooled [B, D])``."""
+        # Evict BEFORE computing missing so in-batch cache hits are never dropped mid-call.
+        if len(self._cache) + len(expressions) > self.max_cache:
+            self._cache.clear()
         missing = [e for e in expressions if e not in self._cache]
         if missing:
             uniq = list(dict.fromkeys(missing))
@@ -273,8 +276,6 @@ class CachedTokenEncoder:
             toks, mask, pooled = self.encoder(tok_ids)
             # Trim to actual max valid length per cached item (saves CPU RAM cleanly)
             for idx, expr in enumerate(uniq):
-                if len(self._cache) >= self.max_cache:
-                    self._cache.clear()
                 vlen = max(1, int(mask[idx].sum().item()))
                 self._cache[expr] = (
                     toks[idx, :vlen].half().cpu(),
