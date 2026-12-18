@@ -19,8 +19,8 @@ from __future__ import annotations
 import math
 
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
+from torch import nn
 
 from ultralytics.utils.tal import dist2bbox, make_anchors
 
@@ -77,6 +77,7 @@ def compute_loop_uncertainty(
     gamma: float = 2.0,
     lambda_drift: float = 0.5,
     lambda_ent: float = 0.5,
+    m_out_norm: float = -0.15,
 ) -> dict[str, torch.Tensor]:
     """Zero-parameter step-wise uncertainty reader from ``t=1`` and ``t=K`` outputs.
 
@@ -88,19 +89,26 @@ def compute_loop_uncertainty(
         sim_last (torch.Tensor): Step-K cosine similarity logits ``[B, N, Nc]``.
         obj_last (torch.Tensor): Step-K agnostic objectness probabilities ``[B, N]``.
         tau (torch.Tensor | float): Clamped temperature in ``[1.0, 30.0]``.
-        m_out (float): Out-of-distribution energy threshold.
+        m_out (float): Out-of-distribution energy threshold for raw energy ``E_K``.
         beta (float): Sigmoid slope on final energy.
         gamma (float): Exponential damping rate on positive energy drop ``delta_E > 0``.
         lambda_drift (float): Weight on step-wise feature drift in ``U_fn``.
         lambda_ent (float): Weight on normalized semantic entropy in ``U_fn``.
+        m_out_norm (float): Universal OOD threshold for vocabulary/temperature-invariant
+            normalized free energy ``E_K_norm = E_K + log(Nc) / tau`` (0 at cos=0).
 
     Returns:
-        (dict[str, torch.Tensor]): Dictionary containing ``E_1``, ``E_K``, ``delta_E``,
-            ``drift``, ``entropy_K``, ``U_unk``, ``U_fn``, and ``frame_risk_score``.
+        (dict[str, torch.Tensor]): Dictionary containing ``E_1``, ``E_K``, ``E_1_norm``,
+            ``E_K_norm``, ``delta_E``, ``drift``, ``entropy_K``, ``S_unk``, ``S_unk_norm``,
+            ``S_fn``, ``U_unk``, ``U_unk_norm``, ``U_fn``, and ``frame_risk_score``.
     """
-    e1 = compute_free_energy(sim_first, tau)
-    ek = compute_free_energy(sim_last, tau)
-    delta_e = e1 - ek  # > 0 means contraction toward known manifold (occluded known)
+    tau_f = torch.as_tensor(tau, device=sim_last.device, dtype=torch.float32).clamp(TAU_MIN, TAU_MAX_TEXT)
+    e1 = compute_free_energy(sim_first, tau_f)
+    ek = compute_free_energy(sim_last, tau_f)
+    nc_offset = math.log(max(sim_last.shape[-1], 1)) / tau_f
+    e1_norm = e1 + nc_offset
+    ek_norm = ek + nc_offset
+    delta_e = e1 - ek  # > 0 means contraction toward known manifold (occluded known); invariant to nc_offset
 
     cos_sim = (emb_last.float() * emb_first.float()).sum(dim=-1).clamp(-1.0, 1.0)
     drift = 1.0 - cos_sim  # in [0, 2]
@@ -111,12 +119,15 @@ def compute_loop_uncertainty(
     o1 = obj_first.float().clamp(1e-6, 1.0)
 
     # Pure semantic-dynamic OOD & FN scores (debiased from Known-favoring O_K gap)
-    s_unk = torch.sigmoid(beta * (ek - m_out)) * torch.exp(-gamma * F.relu(delta_e))
+    damp = torch.exp(-gamma * F.relu(delta_e))
+    s_unk = torch.sigmoid(beta * (ek - m_out)) * damp
+    s_unk_norm = torch.sigmoid(beta * (ek_norm - m_out_norm)) * damp
     s_fn = lambda_drift * drift + lambda_ent * ent_k
 
     # Gentle background gating O_K^0.25 preserves energy+delta_E dominance over O_K bias
     ok_gate = ok.pow(0.25)
     u_unk = ok_gate * s_unk
+    u_unk_norm = ok_gate * s_unk_norm
     u_fn = ok_gate * s_fn
 
     # Frame-level early-exit scalar computed purely from t=1 outputs (top-k mean)
@@ -127,12 +138,16 @@ def compute_loop_uncertainty(
     return {
         "E_1": e1,
         "E_K": ek,
+        "E_1_norm": e1_norm,
+        "E_K_norm": ek_norm,
         "delta_E": delta_e,
         "drift": drift,
         "entropy_K": ent_k,
         "S_unk": s_unk,
+        "S_unk_norm": s_unk_norm,
         "S_fn": s_fn,
         "U_unk": u_unk,
+        "U_unk_norm": u_unk_norm,
         "U_fn": u_fn,
         "frame_risk_score": frame_risk_score,
     }

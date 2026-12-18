@@ -22,8 +22,8 @@ import math
 from typing import Any
 
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
+from torch import nn
 
 from ultralytics.nn.modules.head_open import compute_free_energy
 from ultralytics.utils.loss import BboxLoss
@@ -125,6 +125,8 @@ class OpenLoopLoss(nn.Module):
         self.pseudo_pos_start_ratio: float = 0.80
         self.max_pseudo_pos_per_img: int = 3
         self.sem_neg_ignore_thr: float = 0.0  # Ignore negative cls BCE when cos(proto_pos, proto_neg) > thr (e.g. 0.82)
+        self.unk_max_cos_thr: float = 0.0  # Semantic safety gate for L_open unknown mining (e.g. 0.25 in Mode B+A)
+        self.hard_neg_focal_gamma: float = 0.0  # Optional asymmetric focal exponent on negative cls targets (e.g. 0.5)
 
         self.epoch_progress: float = 0.0  # Updated by trainer callback via set_epoch_progress
         self.ema_momentum: float = 0.99
@@ -616,6 +618,14 @@ class OpenLoopLoss(nn.Module):
             sem_keep_t, sem_ign_t = self._compute_sem_neg_keep_mask(eff_targets_t, sem_conflict)
             sem_neg_ignored_count += sem_ign_t
             bce_raw = self.bce(sim_t.float(), eff_targets_t.float())
+            if self.hard_neg_focal_gamma > 0.0:
+                neg_prob = torch.sigmoid(sim_t.detach().float()).clamp(1e-4, 1.0)
+                neg_mod = torch.where(
+                    eff_targets_t > 0.0,
+                    torch.ones_like(neg_prob),
+                    neg_prob.pow(float(self.hard_neg_focal_gamma)),
+                )
+                bce_raw = bce_raw * neg_mod
             if sem_keep_t is not None:
                 bce_raw = bce_raw * sem_keep_t
             if stal_weight_t is not None:
@@ -735,9 +745,15 @@ class OpenLoopLoss(nn.Module):
                 l_in = e_last.sum() * 0.0
 
             obj_last_det = steps_pred[-1]["obj"].detach()
-            unk_mask = (obj_last_det > self.theta_obj) & (last_max_gt_iou < 0.1) & (~fg_mask_last)
+            iou_cap = 0.05 if self.unk_max_cos_thr > 0.0 else 0.1
+            geo_min = 0.45 if self.unk_max_cos_thr > 0.0 else 0.35
+            unk_mask = (obj_last_det > self.theta_obj) & (last_max_gt_iou < iou_cap) & (~fg_mask_last)
             if self.obj_neg_mode == "loop_geo" and last_c_geo is not None:
-                unk_mask = unk_mask & (last_c_geo > 0.35)
+                unk_mask = unk_mask & (last_c_geo > geo_min)
+            if self.unk_max_cos_thr > 0.0:
+                cos_last_det = steps_pred[-1].get("cos_logits", steps_pred[-1]["sim"]).detach().float()
+                max_cos_last = (cos_last_det / tau.detach().float().clamp_min(1.0)).max(dim=-1).values
+                unk_mask = unk_mask & (max_cos_last < float(self.unk_max_cos_thr))
 
             # Cap mined pseudo-unknowns to top-K per image by objectness to prevent background flood
             if self.max_pseudo_unk_per_img > 0 and unk_mask.any():

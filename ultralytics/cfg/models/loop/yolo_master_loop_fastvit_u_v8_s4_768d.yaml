@@ -1,0 +1,14 @@
+# YOLO-Master-Loop-U-v8-S4-768d (120.4M, Native 768-d MobileCLIP2-S4 Vision-Text Alignment + V3-SemFB + Box Shortcut)
+# Aligns MobileCLIP2-S4 vision backbone directly with its OWN native 768-d MobileCLIP2-S4 text hypersphere
+# (ImageNet ZS 81.9%), eliminating cross-model 512-d MobileCLIP2-B alignment gap at near-zero latency cost.
+
+nc: 365
+scales:
+  u: [1.0, 1.0, 1024]
+
+backbone:
+  - [-1, 1, MobileCLIP2Backbone, ["fastvit_mci4", 384, "mobileclip2_s4"]] # 0: MobileCLIP2-S4 -> C=384
+
+head:
+  - [-1, 1, SharedLoopBlock, [384, 2, 2, 6, True, 768]] # 1: C=384, K=2, 6 heads, V3-SemFB (native 768-d)
+  - [-1, 1, OpenCodaHead, [nc, 384, 16, "text", 768, True, True]] # 2: 768-d MobileCLIP2-S4 + RepRTA + Box Shortcut

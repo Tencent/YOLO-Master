@@ -617,6 +617,24 @@ def main() -> None:
             "semantic FFN & global attention; 'freeze_all' freezes the entire base backbone."
         ),
     )
+    parser.add_argument(
+        "--unk-theta-obj",
+        type=float,
+        default=0.65,
+        help="Objectness threshold for L_open pseudo-unknown mining (default 0.65).",
+    )
+    parser.add_argument(
+        "--unk-max-cos-thr",
+        type=float,
+        default=0.0,
+        help="Semantic safety gate for L_open unknown mining: only mine when max_c cos(V_K, W_c) < thr (e.g. 0.25); 0 disables.",
+    )
+    parser.add_argument(
+        "--hard-neg-focal-gamma",
+        type=float,
+        default=0.0,
+        help="Optional asymmetric focal exponent on negative cls BCE targets (e.g. 0.5) to sharpen hard-negative boundaries; 0 disables.",
+    )
     parser.add_argument("--save-dir", type=Path, default=Path("runs/loop_probe/default"))
     args = parser.parse_args()
 
@@ -714,6 +732,9 @@ def main() -> None:
     model.criterion.cls_neg_exempt = bool(args.cls_neg_exempt)
     model.criterion.pseudo_pos_enabled = bool(args.pseudo_pos)
     model.criterion.sem_neg_ignore_thr = float(args.sem_neg_ignore_thr)
+    model.criterion.theta_obj = float(args.unk_theta_obj)
+    model.criterion.unk_max_cos_thr = float(args.unk_max_cos_thr)
+    model.criterion.hard_neg_focal_gamma = float(args.hard_neg_focal_gamma)
     if args.freeze_obj:
         model.criterion.alpha_bg = 0.0
     if is_main and args.sem_neg_ignore_thr > 0.0:

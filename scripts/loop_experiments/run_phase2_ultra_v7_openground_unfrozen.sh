@@ -16,7 +16,7 @@ set -euo pipefail
 
 REPO="${REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
 PY="${PY:-/vepfs_comp_robot/comp_robot/home/xu.lin/codes/.artifacts/yolo_master_coco_venv/bin/python}"
-CFG="${CFG:-ultralytics/cfg/models/loop/yolo_master_loop_fastvit_u_v3_semfb.yaml}"
+CFG="${CFG:-ultralytics/cfg/models/loop/yolo_master_loop_fastvit_u_v7_sota.yaml}"
 JOINT_DIR="${JOINT_DIR:-/comp_robot/home/xu.lin/datasets/super18k_openground_2m7}"
 DATA_YAML="${DATA_YAML:-${JOINT_DIR}/super18k_openground_18k.yaml}"
 PROTO_PT="${PROTO_PT:-/comp_robot/home/xu.lin/datasets/clip_prototypes/super_ontology_20k_mclip2b.pt}"
@@ -89,7 +89,8 @@ echo "[$(date)] [Ultra-v7 Stage 1] Launching ${EPOCHS_S1}e @640px unfrozen low-L
   --dynamic-vocab 160 --dynamic-vocab-core 365 \
   --hard-neg-ratio 0.35 --hard-neg-min-cos 0.55 --hard-neg-max-cos 0.80 \
   --rare-neg-ratio 0.35 --rare-neg-power 0.5 --sem-neg-ignore-thr 0.82 \
-  --stal-small-boost 1.0 --use-progloss --multi-scale --lambda-distill 0.2 --lambda-open 0.0 \
+  --stal-small-boost 1.0 --use-progloss --multi-scale --lambda-distill 0.2 \
+  --lambda-open 0.05 --unk-theta-obj 0.60 --unk-max-cos-thr 0.25 \
   --text-jitter 0.03 --tau-max 20.0 \
   --num-steps 2 --p-step3 0.15 --use-ema \
   --imgsz 640 --batch 64 --workers 8 \
@@ -112,7 +113,8 @@ if [ "$RUN_POLISH768" -eq 1 ]; then
     --dynamic-vocab 160 --dynamic-vocab-core 365 \
     --hard-neg-ratio 0.35 --hard-neg-min-cos 0.55 --hard-neg-max-cos 0.80 \
     --rare-neg-ratio 0.35 --rare-neg-power 0.5 --sem-neg-ignore-thr 0.82 \
-    --stal-small-boost 1.0 --use-progloss --lambda-distill 0.2 --lambda-open 0.0 \
+    --stal-small-boost 1.0 --use-progloss --lambda-distill 0.2 \
+    --lambda-open 0.05 --unk-theta-obj 0.60 --unk-max-cos-thr 0.25 \
     --text-jitter 0.03 --tau-max 20.0 \
     --num-steps 2 --p-step3 0.15 --use-ema \
     --imgsz 768 --batch 48 --workers 8 \
