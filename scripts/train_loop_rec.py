@@ -300,10 +300,12 @@ def load_ovd_base_checkpoint(
     model: LoopDetectionModel,
     weights_path: str | Path,
     device: torch.device,
+    semfb_proto_cap: int = 365,
 ) -> dict[str, int]:
-    """Load a trained Zero-Shot OVD checkpoint (auto-mounting MoLoRA backbone if present in state_dict)."""
+    """Load a trained Zero-Shot OVD checkpoint (auto-mounting MoLoRA & real prefix prototypes for V3-SemFB)."""
     ckpt = torch.load(str(weights_path), map_location="cpu", weights_only=False)
-    sd = ckpt.get("model", ckpt.get("state_dict", ckpt)) if isinstance(ckpt, dict) else ckpt
+    sd = ckpt.get("ema") or ckpt.get("model") or ckpt.get("state_dict") or ckpt if isinstance(ckpt, dict) else ckpt
+    sd = {k: v for k, v in sd.items() if not k.startswith("criterion.")}
 
     # Auto-detect MoLoRA backbone weights (mirrors scripts/eval_loop_visual_prompt.py)
     has_molora = any(".experts." in k and ".backbone." in k for k in sd)
@@ -342,8 +344,18 @@ def load_ovd_base_checkpoint(
     model_sd = model.state_dict()
     filtered = {k: v for k, v in sd.items() if k in model_sd and model_sd[k].shape == v.shape}
     model.load_state_dict(filtered, strict=False)
+    # Install real canonical prefix prototypes (0..364 O365 core) so V3-SemFB uses a valid semantic manifold
+    proto_keys = [k for k in sd if k.endswith(".prototypes") and sd[k].ndim == 2]
+    n_protos = 0
+    if proto_keys and hasattr(model.model[-1], "set_text_prototypes"):
+        p_raw = sd[proto_keys[0]]
+        n_keep = min(int(p_raw.shape[0]), max(1, int(semfb_proto_cap)))
+        model.model[-1].set_text_prototypes(p_raw[:n_keep])
+        if hasattr(model.model[-1], "fuse_text_adapter"):
+            model.model[-1].fuse_text_adapter()
+        n_protos = n_keep
     model.to(device)
-    return {"loaded": len(filtered), "total_ckpt": len(sd), "has_molora": int(has_molora)}
+    return {"loaded": len(filtered), "total_ckpt": len(sd), "has_molora": int(has_molora), "semfb_protos": n_protos}
 
 
 @torch.no_grad()
@@ -358,14 +370,16 @@ def evaluate_rec(
     exist_thr: float = 0.50,
     num_steps: int | None = None,
     use_amp: bool = True,
-) -> dict[str, float]:
-    """Evaluate Mode C Recurrent-REC across a DataLoader and return academic metrics."""
+) -> dict[str, Any]:
+    """Evaluate Mode C Recurrent-REC globally and per source subset (RefCOCO/+/g, G-RefCOCO, HumanRef-CoT)."""
     raw = model.module if isinstance(model, DDP) else model
     was_vl_train = bool(raw.vl_loop.training)
     raw.eval()
 
-    pred_boxes_all: list[torch.Tensor] = []
+    pred_single_all: list[torch.Tensor] = []
+    pred_multi_all: list[torch.Tensor] = []
     gt_boxes_all: list[torch.Tensor] = []
+    sources_all: list[str] = []
     amp_ctx = (
         torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16)
         if (use_amp and device.type == "cuda")
@@ -377,22 +391,42 @@ def evaluate_rec(
         toks, mask, pooled = text_encoder.encode_batch(batch["expressions"])
         with amp_ctx:
             out = raw.forward_rec(imgs, toks, text_mask=mask, text_pooled=pooled, num_steps=num_steps)
-        decoded = decode_rec_predictions(
+        dec_s = decode_rec_predictions(
             dbox=out["dbox"],
             rec_prob=out["rec_prob"],
-            exist_prob=out["exist_prob"] if eval_mode == "multi" else None,
-            mode=eval_mode,
+            exist_prob=None,
+            mode="single",
+        )
+        dec_m = decode_rec_predictions(
+            dbox=out["dbox"],
+            rec_prob=out["rec_prob"],
+            exist_prob=out["exist_prob"],
+            mode="multi",
             score_thr=score_thr,
             nms_iou=nms_iou,
             exist_thr=exist_thr,
         )
-        for (pb, _), gb in zip(decoded, batch["gt_xyxy_px"]):
-            pred_boxes_all.append(pb.cpu())
+        for (ps, _), (pm, _), gb, src in zip(dec_s, dec_m, batch["gt_xyxy_px"], batch["sources"]):
+            pred_single_all.append(ps.cpu())
+            pred_multi_all.append(pm.cpu())
             gt_boxes_all.append(gb.cpu())
+            sources_all.append(str(src))
 
     if was_vl_train:
         raw.vl_loop.train()
-    return compute_rec_metrics(pred_boxes_all, gt_boxes_all, iou_thr=0.5)
+
+    main_preds = pred_multi_all if eval_mode == "multi" else pred_single_all
+    metrics: dict[str, Any] = compute_rec_metrics(main_preds, gt_boxes_all, iou_thr=0.5)
+
+    per_source: dict[str, dict[str, float]] = {}
+    for src in sorted(set(sources_all)):
+        idxs = [i for i, s in enumerate(sources_all) if s == src]
+        use_multi = src in {"grefcoco", "humanref_cot"}
+        p_sub = [pred_multi_all[i] if use_multi else pred_single_all[i] for i in idxs]
+        g_sub = [gt_boxes_all[i] for i in idxs]
+        per_source[src] = compute_rec_metrics(p_sub, g_sub, iou_thr=0.5)
+    metrics["per_source"] = per_source
+    return metrics
 
 
 class _RECForwardWrapper(torch.nn.Module):
@@ -500,7 +534,7 @@ def main() -> None:
     val_ds = RECJsonlDataset(args.val_manifest, imgsz=args.imgsz, augment=False)
     val_loader = DataLoader(
         val_ds,
-        batch_size=args.batch,
+        batch_size=args.batch * 2,
         shuffle=False,
         num_workers=args.workers,
         pin_memory=(device.type == "cuda"),
@@ -596,6 +630,12 @@ def main() -> None:
                 f"Pr(F1=1)={metrics['pr_f1_1'] * 100:.2f}% | N-acc={metrics['n_acc'] * 100:.2f}% | "
                 f"T-acc={metrics['t_acc'] * 100:.2f}% | mIoU={metrics['mean_iou'] * 100:.2f}%"
             )
+            for s_name, s_m in metrics.get("per_source", {}).items():
+                log(
+                    f"  [E{epoch:02d} {s_name:12s}] Acc@0.5={s_m['acc_at_05'] * 100:.2f}% | "
+                    f"Pr(F1=1)={s_m['pr_f1_1'] * 100:.2f}% | mIoU={s_m['mean_iou'] * 100:.2f}% "
+                    f"(n={int(s_m['n_samples'])})"
+                )
             ckpt_payload = {
                 "epoch": epoch,
                 "vl_loop": model.vl_loop.state_dict(),

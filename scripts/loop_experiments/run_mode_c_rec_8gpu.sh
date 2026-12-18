@@ -43,5 +43,5 @@ echo "  Save Dir  : ${SAVE_DIR}"
   --rec-dim 128 \
   --neg-expr-prob 0.15 \
   --hflip-prob 0.35 \
-  --workers 6 \
+  --workers "${WORKERS:-4}" \
   --save-dir "$SAVE_DIR"
