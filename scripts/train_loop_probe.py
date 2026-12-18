@@ -652,6 +652,17 @@ def main() -> None:
     if args.weights:
         ckpt = torch.load(args.weights, map_location="cpu", weights_only=False)
         sd = ckpt.get("ema") or ckpt.get("model") or ckpt
+        if not args.backbone_molora:
+            from scripts.merge_molora_checkpoint import has_molora_keys, merge_molora_state_dict
+
+            if has_molora_keys(sd):
+                sd, merge_st = merge_molora_state_dict(sd, mode="ema", alpha_mult=2.0, use_rslora=True)
+                if is_main:
+                    print(
+                        f"[YOLO-PEFT MoLoRA -> Plain] Auto-merged {merge_st['layers_merged']} MoLoRA layers "
+                        f"(mode={merge_st['mode']}, ema_used={merge_st.get('ema_buffers_used', 0)}, "
+                        f"mean_rel_delta={merge_st.get('mean_delta_rel_norm', 0.0):.4f}) from {args.weights}."
+                    )
         loaded_ckpt_sd = sd
         cur_sd = model.state_dict()
         filtered = {k: v for k, v in sd.items() if k in cur_sd and cur_sd[k].shape == v.shape}
@@ -763,11 +774,7 @@ def main() -> None:
             for pname, p in bb.named_parameters():
                 if p.requires_grad:
                     continue
-                is_early_spatial = (
-                    pname.startswith("stem.")
-                    or pname.startswith("stages_0.")
-                    or pname.startswith("stages_1.")
-                )
+                is_early_spatial = pname.startswith(("stem.", "stages_0.", "stages_1."))
                 is_mid_spatial = (
                     ("stages_2." in pname or "stages_3." in pname)
                     and any(tok in pname for tok in (".downsample.", ".token_mixer."))
@@ -794,6 +801,15 @@ def main() -> None:
         t_ckpt = torch.load(args.teacher_weights, map_location="cpu", weights_only=False)
         t_sd = t_ckpt.get("ema", t_ckpt.get("model", t_ckpt))
         t_sd = {k: v for k, v in t_sd.items() if not k.startswith("criterion.")}
+        from scripts.merge_molora_checkpoint import has_molora_keys, merge_molora_state_dict
+
+        if has_molora_keys(t_sd):
+            t_sd, t_merge_st = merge_molora_state_dict(t_sd, mode="ema", alpha_mult=2.0, use_rslora=True)
+            if is_main:
+                print(
+                    f"[FamilyKD] Auto-merged {t_merge_st['layers_merged']} MoLoRA layers in teacher "
+                    f"{args.teacher_weights} (mean_rel_delta={t_merge_st.get('mean_delta_rel_norm', 0.0):.4f})."
+                )
         t_proto_key = next((k for k in t_sd if k.endswith(".prototypes")), None)
         t_nc = int(t_sd[t_proto_key].shape[0]) if t_proto_key is not None else nc
         family_teacher = LoopDetectionModel(args.teacher_cfg, nc=t_nc, verbose=False)
