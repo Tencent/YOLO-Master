@@ -87,3 +87,42 @@ def test_vl_loop_v2_refiner_arbitrary_text_dim_and_gradients() -> None:
         assert torch.isfinite(loss)
         n_grads = sum(1 for p in refiner.parameters() if p.grad is not None)
         assert n_grads > 0
+
+
+def test_compute_vl_loop_v2_loss_handles_pos_and_no_target() -> None:
+    """Loss must stay finite and match proposal targets across mixed positive and no-target samples."""
+    from scripts.train_loop_rec_v2 import compute_vl_loop_v2_loss
+
+    torch.manual_seed(1)
+    refiner = VLLoopV2Refiner(feat_channels=32, text_dim=64, hidden_dim=32, num_heads=4, num_steps=2)
+    feats = [torch.randn(2, 32, 20, 20), torch.randn(2, 32, 10, 10), torch.randn(2, 32, 5, 5)]
+    boxes = torch.tensor(
+        [
+            [[64.0, 64.0, 256.0, 256.0], [320.0, 320.0, 480.0, 480.0]],
+            [[100.0, 100.0, 300.0, 300.0], [350.0, 100.0, 500.0, 250.0]],
+        ]
+    )
+    obj = torch.tensor([[0.9, 0.7], [0.8, 0.6]])
+    text_tokens = torch.randn(2, 8, 64)
+    text_mask = torch.zeros(2, 8, dtype=torch.bool)
+    text_mask[0, :5] = True
+    text_mask[1, :6] = True
+
+    out = refiner(feats, boxes, obj, text_tokens, text_mask, img_h=640.0, img_w=640.0, num_steps=2)
+    # Sample 0 has 1 positive GT matching box 0; Sample 1 is a no-target negative expression
+    loss, stats = compute_vl_loop_v2_loss(
+        out,
+        boxes,
+        gt_batch_idx=torch.tensor([0.0]),
+        gt_boxes_xywh_norm=torch.tensor([[0.25, 0.25, 0.30, 0.30]]),
+        has_target=torch.tensor([1.0, 0.0]),
+        text_mask=text_mask,
+        img_h=640.0,
+        img_w=640.0,
+    )
+    assert torch.isfinite(loss)
+    assert stats["pos_q"] >= 1.0
+    loss.backward()
+    assert refiner.rec_head.weight.grad is not None
+    assert refiner.delta_box_head[-1].weight.grad is not None
+
