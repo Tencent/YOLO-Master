@@ -112,3 +112,19 @@ echo "[$(date)] [Watch Stage C] Building Super18K + OpenGround-2.3M joint manife
 cat "$LOG_DIR/build_joint_2m7.log"
 
 echo "[$(date)] [Watch Stage C] ALL DONE! Ready to launch Ultra-v7."
+
+if [ "${AUTO_LAUNCH_V7:-0}" -eq 1 ]; then
+  echo "[$(date)] [Watch Stage C] AUTO_LAUNCH_V7=1 enabled! Checking for any active train_loop_probe.py..."
+  for _ in $(seq 1 60); do
+    if ! pgrep -f "train_loop_probe.py" >/dev/null 2>&1; then
+      break
+    fi
+    echo "[$(date)] [Watch Stage C] Another train_loop_probe.py is still finishing; waiting 60s..."
+    sleep 60
+  done
+  V7_WARMSTART="$(pick_verifier)"
+  echo "[$(date)] [Watch Stage C] Auto-launching Ultra-v7 from warmstart=${V7_WARMSTART}..."
+  bash "$REPO/scripts/loop_experiments/run_phase2_ultra_v7_openground_unfrozen.sh" "$V7_WARMSTART" \
+    > "$REPO/runs/loop_ov/ultra_v7_autolaunch.log" 2>&1
+  echo "[$(date)] [Watch Stage C] Ultra-v7 run finished!"
+fi
