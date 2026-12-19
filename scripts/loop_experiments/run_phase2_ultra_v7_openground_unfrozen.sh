@@ -20,6 +20,8 @@ CFG="${CFG:-ultralytics/cfg/models/loop/yolo_master_loop_fastvit_u_v7_sota.yaml}
 JOINT_DIR="${JOINT_DIR:-/comp_robot/home/xu.lin/datasets/super18k_openground_2m7}"
 DATA_YAML="${DATA_YAML:-${JOINT_DIR}/super18k_openground_18k.yaml}"
 PROTO_PT="${PROTO_PT:-/comp_robot/home/xu.lin/datasets/clip_prototypes/super_ontology_20k_mclip2b.pt}"
+DINO_TEACHER="${DINO_TEACHER:-/comp_robot/home/xu.lin/ckpts/dinov3-vitl16-pretrain-lvd1689m}"
+DINO_WEIGHT="${DINO_WEIGHT:-0.25}"
 NPROC="${NPROC:-8}"
 PORT="${PORT:-29711}"
 PORT_POLISH="${PORT_POLISH:-29712}"
@@ -91,6 +93,7 @@ echo "[$(date)] [Ultra-v7 Stage 1] Launching ${EPOCHS_S1}e @640px unfrozen low-L
   --rare-neg-ratio 0.35 --rare-neg-power 0.5 --sem-neg-ignore-thr 0.82 \
   --stal-small-boost 1.0 --use-progloss --multi-scale --lambda-distill 0.2 \
   --lambda-open 0.05 --unk-theta-obj 0.60 --unk-max-cos-thr 0.25 \
+  --dense-teacher "$DINO_TEACHER" --dense-teacher-weight "$DINO_WEIGHT" --dense-teacher-size 512 \
   --text-jitter 0.03 --tau-max 20.0 \
   --num-steps 2 --p-step3 0.15 --use-ema \
   --imgsz 640 --batch 64 --workers 8 \
@@ -115,6 +118,7 @@ if [ "$RUN_POLISH768" -eq 1 ]; then
     --rare-neg-ratio 0.35 --rare-neg-power 0.5 --sem-neg-ignore-thr 0.82 \
     --stal-small-boost 1.0 --use-progloss --lambda-distill 0.2 \
     --lambda-open 0.05 --unk-theta-obj 0.60 --unk-max-cos-thr 0.25 \
+    --dense-teacher "$DINO_TEACHER" --dense-teacher-weight "$DINO_WEIGHT" --dense-teacher-size 512 \
     --text-jitter 0.03 --tau-max 20.0 \
     --num-steps 2 --p-step3 0.15 --use-ema \
     --imgsz 768 --batch 48 --workers 8 \
