@@ -635,6 +635,24 @@ def main() -> None:
         default=0.0,
         help="Optional asymmetric focal exponent on negative cls BCE targets (e.g. 0.5) to sharpen hard-negative boundaries; 0 disables.",
     )
+    parser.add_argument(
+        "--dense-teacher",
+        type=str,
+        default="",
+        help="Optional local DINOv3/DINOv2 directory (e.g. ModelScope facebook/dinov3-vitl16-pretrain-lvd1689m) for training-only P3/P4 distillation (0 inference overhead).",
+    )
+    parser.add_argument(
+        "--dense-teacher-weight",
+        type=float,
+        default=0.0,
+        help="Loss weight for --dense-teacher Cosine+Gram P3/P4 distillation (typical: 0.2-0.5).",
+    )
+    parser.add_argument(
+        "--dense-teacher-size",
+        type=int,
+        default=512,
+        help="Input resolution fed to frozen --dense-teacher (default 512).",
+    )
     parser.add_argument("--save-dir", type=Path, default=Path("runs/loop_probe/default"))
     args = parser.parse_args()
 
@@ -848,6 +866,28 @@ def main() -> None:
                 f"(weight={args.teacher_distill_weight})."
             )
 
+    # Optional frozen DINOv3 / DINOv2 dense geometric teacher for training-only P3/P4 distillation (0 inference cost)
+    dense_teacher = None
+    dense_distiller = None
+    if args.dense_teacher and args.dense_teacher_weight > 0.0:
+        from ultralytics.nn.modules.dense_distill import DenseFoundationDistiller, FrozenDINOv3Teacher
+
+        dense_teacher = FrozenDINOv3Teacher(
+            args.dense_teacher, device=device, dtype=torch.bfloat16, input_size=int(args.dense_teacher_size)
+        )
+        student_ch = [int(c) for c in (getattr(model.model[1], "channels", 384),)] * 3
+        dense_distiller = DenseFoundationDistiller(
+            student_channels=student_ch,
+            teacher_dim=dense_teacher.hidden_size,
+            scale_indices=(0, 1),
+            gram_weight=0.5,
+        ).to(device)
+        if is_main:
+            print(
+                f"[DenseKD] Loaded frozen DINOv3 teacher {args.dense_teacher} (dim={dense_teacher.hidden_size}, "
+                f"sz={args.dense_teacher_size}, weight={args.dense_teacher_weight}) for P3/P4 zero-overhead distill."
+            )
+
     # Precompute Tier-1 semantic-safe hard-negative lookup table [Nc, K_hn] (cos in [hard_neg_min_cos, hard_neg_max_cos])
     hard_neg_table: torch.Tensor | None = None
     if args.hard_neg_ratio > 0.0 and args.dynamic_vocab > 0 and args.dynamic_vocab < nc:
@@ -929,6 +969,8 @@ def main() -> None:
             )
     else:
         optimizer = torch.optim.AdamW(ddp_model.parameters(), lr=args.lr0, weight_decay=args.weight_decay)
+    if dense_distiller is not None:
+        optimizer.add_param_group({"params": list(dense_distiller.parameters()), "lr": args.lr0, "lr_scale": 1.0})
     use_amp = device.type == "cuda" and args.amp_dtype != "fp32"
     amp_dtype = torch.bfloat16 if args.amp_dtype == "bf16" else torch.float16
     scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda" and args.amp_dtype == "fp16"))
@@ -1146,6 +1188,11 @@ def main() -> None:
                         loss
                         + float(args.teacher_distill_weight) * (l_emb_kd + 0.5 * l_kl_kd + l_obj_kd + l_dyn_kd) * bs_cur
                     )
+                if dense_teacher is not None and dense_distiller is not None and args.dense_teacher_weight > 0.0:
+                    with torch.no_grad():
+                        t_dense_map = dense_teacher(batch["img"])
+                    l_dense_kd = dense_distiller(preds["feats"], t_dense_map)
+                    loss = loss + float(args.dense_teacher_weight) * l_dense_kd * float(batch["img"].shape[0])
 
             raw_model.model[-1].set_active_classes(None)
             batch.pop("ema_k3", None)
