@@ -144,6 +144,14 @@ from .latent_mixture import (
 )
 from .head_open import OpenCodaHead, compute_free_energy, compute_loop_uncertainty, compute_normalized_entropy
 from .loop import MobileCLIP2Backbone, SharedConvStepPrivateBN, SharedLoopBlock, StepFiLM, StepPrivateBN, UnsharedLoopBlock
+from .vl_loop import (
+    BiDirectionalVLCrossAttn,
+    CLIPTokenTextEncoder,
+    RECReadoutHead,
+    Sinusoidal2DCoordEncoder,
+    VLLoopAdapter,
+    VLLoopModule,
+)
 
 __all__ = (
     "AIFI",
@@ -268,13 +276,19 @@ __all__ = (
     "LatentRouter",
     "LatentRoutingContext",
     "MultiScaleLatentMixture",
+    "BiDirectionalVLCrossAttn",
+    "CLIPTokenTextEncoder",
     "MobileCLIP2Backbone",
     "OpenCodaHead",
+    "RECReadoutHead",
     "SharedConvStepPrivateBN",
     "SharedLoopBlock",
+    "Sinusoidal2DCoordEncoder",
     "StepFiLM",
     "StepPrivateBN",
     "UnsharedLoopBlock",
+    "VLLoopAdapter",
+    "VLLoopModule",
     "compute_free_energy",
     "compute_loop_uncertainty",
     "compute_normalized_entropy",

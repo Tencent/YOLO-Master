@@ -1,0 +1,13 @@
+# YOLO-Master-Loop-X-FastViT-S3-V3-SemFB (XLarge tier: ~69M params, targets YOLOE-26x 55.2M / 40.6%)
+# Uses Apple MobileCLIP2-S3 (fastvit_mci3, 62.30M VL-pretrained) + C=320 V3-SemFB + Zero-Overhead RepRTA.
+
+nc: 365
+scales:
+  x: [1.0, 1.0, 1024]
+
+backbone:
+  - [-1, 1, MobileCLIP2Backbone, ["fastvit_mci3", 320, "mobileclip2_s3"]] # 0: MobileCLIP2-S3 -> C=320
+
+head:
+  - [-1, 1, SharedLoopBlock, [320, 2, 2, 4, True, 512]] # 1: C=320, K=2, V3-SemFB
+  - [-1, 1, OpenCodaHead, [nc, 320, 16, "text", 512, True]] # 2: C=320 -> 512 MobileCLIP2-B + Zero-Overhead RepRTA

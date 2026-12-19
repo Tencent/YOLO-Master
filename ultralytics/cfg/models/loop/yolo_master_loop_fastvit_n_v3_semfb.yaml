@@ -1,0 +1,13 @@
+# YOLO-Master-Loop-N-FastViT-T8-V3-SemFB (Nano tier: ~4.4M params, targets YOLOE-26n 3.9M / 24.7%)
+# Uses FastViT-T8 (3.17M, RepMixer+MobileOne single-branch deployable) + C=128 V3-SemFB + Zero-Overhead RepRTA.
+
+nc: 365
+scales:
+  n: [1.0, 1.0, 1024]
+
+backbone:
+  - [-1, 1, MobileCLIP2Backbone, ["fastvit_t8", 128, "timm_in1k"]] # 0: FastViT-T8 -> C=128
+
+head:
+  - [-1, 1, SharedLoopBlock, [128, 2, 2, 4, True, 512]] # 1: C=128, K=2, V3-SemFB
+  - [-1, 1, OpenCodaHead, [nc, 128, 16, "text", 512, True]] # 2: C=128 -> 512 MobileCLIP2-B + Zero-Overhead RepRTA
