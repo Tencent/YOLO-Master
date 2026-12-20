@@ -631,7 +631,7 @@ class _CLIPResBlock(nn.Module):
         self.mlp.c_fc = nn.Linear(width, width * 4)
         self.mlp.c_proj = nn.Linear(width * 4, width)
 
-    def forward(self, x: torch.Tensor, attn_mask: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, attn_mask: torch.Tensor | None) -> torch.Tensor:
         """Apply pre-LN causal MHSA + QuickGELU/GELU MLP."""
         h = self.ln_1(x)
         x = x + self.attn(h, h, h, need_weights=False, attn_mask=attn_mask)[0]
@@ -658,12 +658,14 @@ class CLIPTokenTextEncoder(nn.Module):
         layers: int = 12,
         heads: int = 12,
         output_dim: int | None = None,
+        no_causal_mask: bool = True,
     ) -> None:
         """Initialize CLIP text transformer."""
         super().__init__()
         self.context_length = int(context_length)
         self.width = int(width)
         self.output_dim = int(output_dim) if output_dim is not None else self.width
+        self.no_causal_mask = bool(no_causal_mask)
 
         self.token_embedding = nn.Embedding(vocab_size, self.width)
         self.positional_embedding = nn.Parameter(torch.empty(self.context_length, self.width))
@@ -676,10 +678,24 @@ class CLIPTokenTextEncoder(nn.Module):
         self.register_buffer("causal_mask", mask, persistent=False)
 
     @classmethod
-    def from_checkpoint(cls, ckpt_path: str | Path, map_location: str = "cpu") -> CLIPTokenTextEncoder:
-        """Instantiate and load weights from a MobileCLIP2 / OpenCLIP ``.pt`` checkpoint."""
+    def from_checkpoint(
+        cls,
+        ckpt_path: str | Path,
+        map_location: str = "cpu",
+        no_causal_mask: bool | None = None,
+    ) -> CLIPTokenTextEncoder:
+        """Instantiate and load weights from a MobileCLIP2 / OpenCLIP ``.pt`` checkpoint.
+
+        Apple's ``MobileCLIP2`` text towers (S0–S4) use bidirectional self-attention
+        (``"no_causal_mask": true`` in ``open_clip_config.json``); applying a causal mask
+        collapses template embeddings to ``cos > 0.99``. Auto-enables bidirectional mode
+        for ``mobileclip`` checkpoints unless overridden explicitly.
+        """
         ckpt = torch.load(str(ckpt_path), map_location=map_location, weights_only=False)
         sd = ckpt.get("state_dict", ckpt) if isinstance(ckpt, dict) else ckpt
+
+        if no_causal_mask is None:
+            no_causal_mask = "mobileclip" in str(ckpt_path).lower()
 
         text_sd: dict[str, torch.Tensor] = {}
         for prefix in ("module.text.", "text.", ""):
@@ -717,6 +733,7 @@ class CLIPTokenTextEncoder(nn.Module):
             layers=layers,
             heads=heads,
             output_dim=out_dim,
+            no_causal_mask=bool(no_causal_mask),
         )
         missing, _unexpected = enc.load_state_dict(text_sd, strict=False)
         non_buf_missing = [k for k in missing if k != "causal_mask"]
@@ -739,7 +756,9 @@ class CLIPTokenTextEncoder(nn.Module):
         seq_len = int(token_ids.shape[1])
         x = self.token_embedding(token_ids) + self.positional_embedding[:seq_len]
         x = x.permute(1, 0, 2)  # [L, B, W]
-        attn_mask = self.causal_mask[:seq_len, :seq_len].to(dtype=x.dtype, device=x.device)
+        attn_mask = (
+            None if self.no_causal_mask else self.causal_mask[:seq_len, :seq_len].to(dtype=x.dtype, device=x.device)
+        )
         for blk in self.transformer.resblocks:
             x = blk(x, attn_mask)
         x = self.ln_final(x.permute(1, 0, 2))  # [B, L, W]
