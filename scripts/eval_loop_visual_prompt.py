@@ -461,26 +461,31 @@ def main() -> None:
     if args.calib_mode == "quantile":
         head: OpenCodaHead = model.model[-1]
         v_chunks, o_chunks = [], []
-        for b_i, cal_batch in enumerate(val_loader):
-            if b_i >= 4:
-                break
-            cal_imgs = cal_batch["img"].to(device).float() / 255.0
-            cal_out = model(cal_imgs)
-            v_chunks.append(cal_out["emb_match_last"].float().reshape(-1, head.text_dim))
-            o_chunks.append(cal_out["obj_last"].float().reshape(-1))
+        with torch.no_grad():
+            for b_i, cal_batch in enumerate(val_loader):
+                if b_i >= 4:
+                    break
+                cal_imgs = cal_batch["img"].to(device).float() / 255.0
+                cal_out = model(cal_imgs)
+                v_chunks.append(cal_out["emb_match_last"].detach().float().reshape(-1, head.text_dim))
+                o_chunks.append(cal_out["obj_last"].detach().float().reshape(-1))
         if v_chunks:
-            cal = calibrate_visual_prompt_scalars(
-                v_samples=torch.cat(v_chunks, dim=0),
-                obj_samples=torch.cat(o_chunks, dim=0),
-                w_text=head.get_normalized_prototypes(),
-                w_vis=vis_protos.to(device),
-                tau_text=float(head.tau.detach().item()),
-                b_text=float(head.cls_bias.detach().item()),
-                valid_vis_mask=vis_valid.to(device),
-                mode="quantile",
-            )
+            with torch.no_grad():
+                cal = calibrate_visual_prompt_scalars(
+                    v_samples=torch.cat(v_chunks, dim=0),
+                    obj_samples=torch.cat(o_chunks, dim=0),
+                    w_text=head.get_normalized_prototypes(),
+                    w_vis=vis_protos.to(device),
+                    tau_text=float(head.tau.detach().item()),
+                    b_text=float(head.cls_bias.detach().item()),
+                    valid_vis_mask=vis_valid.to(device),
+                    mode="quantile",
+                )
             tau_vis = cal["tau_vis"]
             bias_vis = cal["b_vis"]
+            del v_chunks, o_chunks
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
             print(f"[Calibration] Auto-calibrated tau_vis={tau_vis:.3f}, bias_vis={bias_vis:.3f}")
 
     # 3. Evaluate requested Prompt modes
