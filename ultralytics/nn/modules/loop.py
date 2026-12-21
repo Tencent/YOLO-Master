@@ -432,17 +432,18 @@ class SharedLoopBlock(nn.Module):
             and "emb_proj_norm" in sem_obj
         ):
             tp_w = text_proj.weight.detach()
-            tp_key = (tp_w.data_ptr(), tuple(tp_w.shape), tp_w._version)
+            tp_key = (tp_w.data_ptr(), tuple(tp_w.shape), tp_w._version, tp_w.dtype)
             if self._sem_fb_cache.get("tp_key") == tp_key:
                 bp_w = self._sem_fb_cache["bp_w"]
             else:
-                with torch.no_grad():
+                with torch.no_grad(), torch.amp.autocast(device_type=tp_w.device.type, enabled=False):
                     bp_w = torch.matmul(self.fb_sem_proj.weight.detach().float(), tp_w.float())
                 self._sem_fb_cache["tp_key"] = tp_key
                 self._sem_fb_cache["bp_w"] = bp_w
-            v_proj = F.linear(sem_obj["emb"].detach().float(), bp_w) / sem_obj[
-                "emb_proj_norm"
-            ].detach().float().clamp_min(1e-12)
+            with torch.amp.autocast(device_type=tp_w.device.type, enabled=False):
+                v_proj = F.linear(sem_obj["emb"].detach().float(), bp_w) / sem_obj[
+                    "emb_proj_norm"
+                ].detach().float().clamp_min(1e-12)
         else:
             if "emb_match" in sem_obj and sem_obj["emb_match"].shape[-1] == self.sem_fb_dim:
                 v_prev = sem_obj["emb_match"].detach()

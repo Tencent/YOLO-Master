@@ -229,6 +229,7 @@ def evaluate_prompt_mode(
     max_det: int,
     device: torch.device,
     fusion_mode: str = "calibrated_logit",
+    max_nms: int = 30000,
 ) -> dict[str, float]:
     """Evaluate ``text``, ``visual``, or ``hybrid`` prompt mode on LVIS minival Fixed AP."""
     head: OpenCodaHead = model.model[-1]
@@ -295,8 +296,8 @@ def evaluate_prompt_mode(
                 continue
             nz = keep_mask.nonzero(as_tuple=False).squeeze(1)
             vals = flat_sc[nz]
-            if vals.numel() > 3000:
-                vals, top_i = torch.topk(vals, k=3000)
+            if vals.numel() > max_nms:
+                vals, top_i = torch.topk(vals, k=max_nms)
                 nz = nz[top_i]
             nc = sc.shape[1]
             anc_idx = nz // nc
@@ -362,6 +363,12 @@ def main() -> None:
     parser.add_argument("--molora-experts", type=int, default=4)
     parser.add_argument("--molora-top-k", type=int, default=2)
     parser.add_argument("--molora-router", type=str, default="linear", choices=["linear", "spatial", "hybrid"])
+    parser.add_argument(
+        "--max-nms",
+        type=int,
+        default=30000,
+        help="Pre-NMS top-K candidates (default 30000, aligned with YOLOE/Ultralytics).",
+    )
     parser.add_argument("--save-json", type=Path, default=None)
     parser.add_argument("--imgsz", type=int, default=640)
     parser.add_argument("--batch", type=int, default=32)
@@ -509,6 +516,7 @@ def main() -> None:
             max_det=1000,
             device=device,
             fusion_mode=args.fusion_mode,
+            max_nms=args.max_nms,
         )
         all_res[mode] = res
         print(f"=== LVIS minival Fixed AP ({mode.upper()} prompt, K={args.num_steps}) ===")

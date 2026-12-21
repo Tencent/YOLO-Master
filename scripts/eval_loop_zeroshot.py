@@ -290,7 +290,19 @@ def main() -> None:
     parser.add_argument("--conf-thresh", type=float, default=0.001)
     parser.add_argument("--iou-thresh", type=float, default=0.65)
     parser.add_argument("--max-det", type=int, default=300)
-    parser.add_argument("--max-nms", type=int, default=10000, help="Pre-NMS top-K candidates (10000 balances speed & LVIS Fixed AP recall).")
+    parser.add_argument(
+        "--max-nms",
+        type=int,
+        default=30000,
+        help="Pre-NMS top-K candidates (default 30000, aligned with YOLOE/Ultralytics).",
+    )
+    parser.add_argument(
+        "--amp-dtype",
+        type=str,
+        default="fp16",
+        choices=["fp16", "fp32", "bf16"],
+        help="Inference autocast dtype (default fp16; box decoding is always FP32).",
+    )
     parser.add_argument("--score-mode", type=str, default="obj_cls", choices=["obj_cls", "cls", "obj_sqrt_cls"])
     parser.add_argument(
         "--eval-tau-scale",
@@ -398,10 +410,18 @@ def main() -> None:
     drift_sum, de_sum, n_batches = 0.0, 0.0, 0
     t0 = time.time()
 
+    amp_map = {"fp16": torch.float16, "bf16": torch.bfloat16, "fp32": None}
+    amp_dtype = amp_map[args.amp_dtype]
+    use_amp = device.type == "cuda" and amp_dtype is not None
+
     with torch.no_grad():
         for batch in loader:
             imgs = batch["img"].to(device, non_blocking=True).float() / 255.0
-            with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")):
+            with torch.amp.autocast(
+                device_type=device.type,
+                dtype=(amp_dtype if amp_dtype is not None else torch.float32),
+                enabled=use_amp,
+            ):
                 out = model(imgs)
 
             dbox_xyxy = xywh2xyxy(out["dbox"].float().transpose(1, 2))  # [B, N, 4]

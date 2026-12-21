@@ -453,13 +453,27 @@ class OpenCodaHead(nn.Module):
         return {"box_dist": box_dist}
 
     def decode_boxes(self, box_dist: torch.Tensor, feats: list[torch.Tensor]) -> torch.Tensor:
-        """Decode DFL box distribution ``[B, 4*reg_max, N]`` into ``xywh`` boxes in input pixels."""
+        """Decode DFL box distribution ``[B, 4*reg_max, N]`` into ``xywh`` boxes in input pixels (always FP32)."""
         shape = feats[0].shape
         if self.dynamic or self.shape != shape or self.anchors.device != box_dist.device:
             self.anchors, self.strides = (x.transpose(0, 1) for x in make_anchors(feats, self.stride, 0.5))
             self.shape = shape
-        dbox = dist2bbox(self.dfl(box_dist), self.anchors.unsqueeze(0), xywh=True, dim=1) * self.strides
-        return dbox  # [B, 4, N]
+        # Always decode in FP32 to avoid bf16 2-4 px grid quantization at 640-800px pixel coordinates.
+        with torch.amp.autocast(device_type=box_dist.device.type, enabled=False):
+            box_dist_fp32 = box_dist.float()
+            anchors_fp32 = self.anchors.to(device=box_dist.device, dtype=torch.float32).unsqueeze(0)
+            strides_fp32 = self.strides.to(device=box_dist.device, dtype=torch.float32)
+            # Ensure DFL projection matches FP32 input even if the model weights were cast to fp16/bf16.
+            dfl_out = (
+                self.dfl(box_dist_fp32)
+                if self.dfl.conv.weight.dtype == torch.float32
+                else torch.nn.functional.conv2d(
+                    box_dist_fp32.view(box_dist_fp32.shape[0], 4, self.reg_max, -1).transpose(2, 1).softmax(1),
+                    self.dfl.conv.weight.float(),
+                ).view(box_dist_fp32.shape[0], 4, -1)
+            )
+            dbox = dist2bbox(dfl_out, anchors_fp32, xywh=True, dim=1) * strides_fp32
+        return dbox  # [B, 4, N], float32
 
     def forward(self, loop_out: dict[str, list] | list[torch.Tensor]) -> dict[str, object]:
         """Process outputs from ``SharedLoopBlock`` (or a single pyramid list).
