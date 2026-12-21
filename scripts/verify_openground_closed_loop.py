@@ -150,6 +150,19 @@ def main() -> None:
     parser.add_argument("--wbf-iou", type=float, default=0.65, help="Min IoU with Ultra box to trigger WBF box sharpening.")
     parser.add_argument("--wbf-obj", type=float, default=0.45, help="Min Ultra objectness to trigger WBF box sharpening.")
     parser.add_argument("--wbf-alpha", type=float, default=0.60, help="Weight on Ultra sharp DFL box in WBF fusion.")
+    parser.add_argument(
+        "--amp-dtype",
+        type=str,
+        default="fp16",
+        choices=["fp16", "fp32", "bf16"],
+        help="Inference autocast dtype (default fp16; box decoding is always FP32).",
+    )
+    parser.add_argument(
+        "--out-label-dir",
+        type=Path,
+        default=None,
+        help="Optional output directory to write purified labels without overwriting Stage B/v1 labels.",
+    )
     parser.add_argument("--device", type=str, default="cuda:0")
     args = parser.parse_args()
 
@@ -195,12 +208,20 @@ def main() -> None:
     n_wbf_refined = 0
     n_gt_kept = 0
 
+    amp_map = {"fp16": torch.float16, "bf16": torch.bfloat16, "fp32": None}
+    amp_dtype = amp_map[args.amp_dtype]
+    use_amp = device.type == "cuda" and amp_dtype is not None
+
     with torch.no_grad():
         for b_idx, items in enumerate(loader):
             if not items:
                 continue
             imgs = torch.stack([x["img"] for x in items], dim=0).to(device, non_blocking=True).float() / 255.0
-            with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")):
+            with torch.amp.autocast(
+                device_type=device.type,
+                dtype=(amp_dtype if amp_dtype is not None else torch.float32),
+                enabled=use_amp,
+            ):
                 out = model(imgs)
             dbox_xyxy = xywh2xyxy(out["dbox"].float().transpose(1, 2))  # [B, N, 4] in imgsz coords
             obj_all = out["obj_last"].float()  # [B, N]
@@ -259,8 +280,10 @@ def main() -> None:
                 # Atomically update label file: 100% human GT + verified & WBF-refined pseudo-boxes
                 lines = [f"{int(g[0])} {float(g[1]):.6f} {float(g[2]):.6f} {float(g[3]):.6f} {float(g[4]):.6f}" for g in gt_list]
                 lines.extend(f"{c} {cx:.6f} {cy:.6f} {nw:.6f} {nh:.6f}" for c, cx, cy, nw, nh in verified_pseudo)
-                lbl_p = Path(rec["lbl"])
+                src_lbl_p = Path(rec["lbl"])
+                lbl_p = (args.out_label_dir / src_lbl_p.name) if args.out_label_dir is not None else src_lbl_p
                 if lines:
+                    lbl_p.parent.mkdir(parents=True, exist_ok=True)
                     lbl_p.write_text("\n".join(lines) + "\n", encoding="utf-8")
                 n_imgs += 1
 
