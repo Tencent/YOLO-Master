@@ -118,6 +118,11 @@ class OpenLoopLoss(nn.Module):
         self.stal_small_boost: float = 0.0
         self.lambda_distill: float = 0.0
         self.use_progloss: bool = False
+        # Ultra-v9 DEQ contraction regularization & Cascade step-wise weights (both default off).
+        self.lambda_deq: float = 0.0
+        self.deq_rho: float = 0.70
+        self.deq_eps: float = 1e-4
+        self.cascade_power: float = 0.0
         self.distill_temp: float = 2.0
         self.distill_mode: str = "logit_kl"  # "logit_kl" (dynamics-safe Top-M KL) or "low_drift_cos"
         self.cls_neg_exempt: bool = False  # Stage-1 slow-thinking classification negative-gradient exemption
@@ -411,8 +416,12 @@ class OpenLoopLoss(nn.Module):
         else:
             self.assigner.num_classes = self.nc
 
-        # Increasing Deep Supervision weights: w1=0.20, w2=0.80 for K=2 (prevents step-1 shortcut collapse)
-        if k_steps == 2:
+        # Increasing Deep Supervision / Cascade weights: w1=0.20, w2=0.80 for K=2 (prevents step-1 shortcut collapse)
+        if self.cascade_power > 0.0 and k_steps >= 2:
+            raw_w = [float(t + 1) ** float(self.cascade_power) for t in range(k_steps)]
+            denom = sum(raw_w)
+            step_weights = [w / denom for w in raw_w]
+        elif k_steps == 2:
             step_weights = [0.20, 0.80]
         else:
             denom = float(k_steps * (k_steps + 1) // 2)
@@ -702,6 +711,27 @@ class OpenLoopLoss(nn.Module):
             if self.eta_contract > 0.0 and fg_mask_last.any():
                 l_contract = F.relu(e_last[fg_mask_last] - e_first[fg_mask_last].detach() + self.delta_e_contract).mean()
                 loss_mono = loss_mono + self.eta_contract * l_contract
+
+        # 2a. Ultra-v9 DEQ Contraction Regularization (zero extra forward pass):
+        #     Bounds ||V_t - V_{t-1}|| / (||V_{t-1} - V_{t-2}|| + eps) <= deq_rho for t >= 2
+        #     to prevent K=3/K=4 loop-depth extrapolation drift blowup.
+        if k_steps >= 3 and self.lambda_deq > 0.0:
+            deq_terms = []
+            for t in range(2, k_steps):
+                v_t = steps_pred[t]["emb"].float()
+                v_m1 = steps_pred[t - 1]["emb"].float()
+                v_m2 = steps_pred[t - 2]["emb"].float()
+                if fg_mask_last.any():
+                    d_curr = (v_t[fg_mask_last] - v_m1[fg_mask_last]).norm(dim=-1)
+                    d_prev = (v_m1[fg_mask_last] - v_m2[fg_mask_last]).detach().norm(dim=-1)
+                else:
+                    d_curr = (v_t - v_m1).norm(dim=-1)
+                    d_prev = (v_m1 - v_m2).detach().norm(dim=-1)
+                ratio = d_curr / (d_prev + float(self.deq_eps))
+                deq_terms.append(F.relu(ratio - float(self.deq_rho)).pow(2).mean())
+            if deq_terms:
+                l_deq = sum(deq_terms) / float(len(deq_terms))
+                loss_mono = loss_mono + float(self.lambda_deq) * l_deq
 
         # 2b. Dynamics-Safe Cross-Step Self-Distillation (CS-SD, Scheme 3):
         #     Temperature-softened Top-M Logit KL teaches fast-thinking t=1 without collapsing drift D_i -> 0.

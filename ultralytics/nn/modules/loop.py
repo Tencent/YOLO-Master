@@ -265,6 +265,8 @@ class SharedLoopBlock(nn.Module):
         use_feedback: bool = False,
         sem_fb_dim: int = 0,
         sem_fb_rank: int = 64,
+        scale_damp: tuple[float, float, float] | None = None,
+        use_p5_broadcast: bool = False,
         ch: list[int] | tuple[int, ...] | None = None,
     ) -> None:
         """Initialize SharedLoopBlock with asymmetric scale operators and Step-Private BN."""
@@ -290,6 +292,21 @@ class SharedLoopBlock(nn.Module):
         self.sem_fb_tangent: bool = True
         self.sem_fb_m_out: float = -0.40
         self.sem_fb_beta: float = 8.0
+        # Ultra-v9 optional per-scale damping (applied at step >= 1 so K=1 keeps full P3 sharpness).
+        self.scale_damp: tuple[float, float, float] | None = (
+            tuple(float(v) for v in scale_damp) if scale_damp is not None else None
+        )
+        self.use_p5_broadcast: bool = bool(use_p5_broadcast)
+        if self.use_p5_broadcast:
+            self.p5_ctx_to_p4: nn.Conv2d | None = nn.Conv2d(self.channels, self.channels, 1, bias=True)
+            self.p5_ctx_to_p3: nn.Conv2d | None = nn.Conv2d(self.channels, self.channels, 1, bias=True)
+            nn.init.zeros_(self.p5_ctx_to_p4.weight)
+            nn.init.zeros_(self.p5_ctx_to_p4.bias)
+            nn.init.zeros_(self.p5_ctx_to_p3.weight)
+            nn.init.zeros_(self.p5_ctx_to_p3.bias)
+        else:
+            self.p5_ctx_to_p4 = None
+            self.p5_ctx_to_p3 = None
 
         # Optional 1x1 alignment if Prelude outputs differ from unified channel width C.
         if ch is not None and any(int(ci) != self.channels for ci in ch):
@@ -530,8 +547,14 @@ class SharedLoopBlock(nn.Module):
         # 2. Asymmetric scale processing + top-down / bottom-up context bridge
         d5 = self.op_p5(x5, step=step)
         d4_in = x4 + F.interpolate(self.td_p5_to_p4(d5, step=step), size=x4.shape[-2:], mode="nearest")
+        p5_ctx: torch.Tensor | None = None
+        if self.p5_ctx_to_p4 is not None and self.p5_ctx_to_p3 is not None and step >= 1:
+            p5_ctx = d5.mean(dim=(-2, -1), keepdim=True)
+            d4_in = d4_in + self.p5_ctx_to_p4(p5_ctx)
         d4 = self.op_p4(d4_in, step=step)
         d3_in = x3 + F.interpolate(self.td_p4_to_p3(d4, step=step), size=x3.shape[-2:], mode="nearest")
+        if p5_ctx is not None and self.p5_ctx_to_p3 is not None:
+            d3_in = d3_in + self.p5_ctx_to_p3(p5_ctx)
         d3 = self.op_p3(d3_in, step=step)
 
         # Light bottom-up feedback so P3 edges enrich P4/P5
@@ -540,11 +563,13 @@ class SharedLoopBlock(nn.Module):
 
         # 3. Step-conditioned FiLM modulation + dense soft-gated residual update
         film_params = self.step_film(step, device=h3.device, dtype=h3.dtype)
+        damp = self.scale_damp if (self.scale_damp is not None and step >= 1) else None
         h_next: list[torch.Tensor] = []
         for idx, (h_s, d_s, (gamma, beta, alpha)) in enumerate(zip((h3, h4, h5), (d3, d4, d5), film_params)):
             delta = (1.0 + gamma) * d_s + beta
             gate = self.gates[idx](h_s, delta, step=step)
-            h_next.append(h_s + alpha * gate * delta)
+            step_scale = float(damp[idx]) if damp is not None else 1.0
+            h_next.append(h_s + (alpha * step_scale) * gate * delta)
         return h_next
 
     def forward(

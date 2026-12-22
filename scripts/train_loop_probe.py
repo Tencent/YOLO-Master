@@ -417,6 +417,43 @@ def main() -> None:
         help="Stochastic Step Dropout probability of running K=1 per batch (e.g. 0.25) to boost K=1 early-exit AP.",
     )
     parser.add_argument("--p-step3", type=float, default=0.0, help="Probability of sampling K=3 per batch for TTS.")
+    parser.add_argument(
+        "--p-step4", type=float, default=0.0, help="Ultra-v9: probability of sampling K=4 per batch for TTS."
+    )
+    parser.add_argument(
+        "--k-curriculum",
+        action="store_true",
+        help="Ultra-v9: linearly ramp p_step3/p_step4 from 0 to full over first 50%% of training.",
+    )
+    parser.add_argument(
+        "--scale-damp",
+        type=str,
+        default="",
+        help="Ultra-v9: comma-separated per-scale residual damping for t>=2 (e.g. '0.25,0.65,1.0').",
+    )
+    parser.add_argument(
+        "--p5-broadcast",
+        action="store_true",
+        help="Ultra-v9: enable zero-init lightweight P5 global context broadcast into P3/P4 for t>=2.",
+    )
+    parser.add_argument(
+        "--lambda-deq",
+        type=float,
+        default=0.0,
+        help="Ultra-v9: DEQ contraction regularization weight when K>=3 (e.g. 0.15).",
+    )
+    parser.add_argument(
+        "--deq-rho",
+        type=float,
+        default=0.70,
+        help="Ultra-v9: target contraction factor rho for DEQ regularization (default 0.70).",
+    )
+    parser.add_argument(
+        "--cascade-power",
+        type=float,
+        default=0.0,
+        help="Ultra-v9: Cascade step-wise weight exponent (e.g. 1.5 -> w_t ~ (t+1)^1.5; 0 keeps default).",
+    )
     parser.add_argument("--use-ema", action="store_true", help="Enable ModelEMA weight smoothing.")
     parser.add_argument("--amp-dtype", type=str, default="bf16", choices=["bf16", "fp16", "fp32"])
     parser.add_argument(
@@ -718,16 +755,38 @@ def main() -> None:
         if is_main:
             print(f"[Mode B] Loaded frozen text prototypes {tuple(text_emb.shape)} from {args.text_prototypes}")
     model.set_loop_steps(args.num_steps)
-    if args.disable_f0 or args.shared_bn:
+    if args.disable_f0 or args.shared_bn or args.scale_damp or args.p5_broadcast:
         from ultralytics.nn.modules.loop import SharedLoopBlock, StepPrivateBN
 
+        damp_vals: tuple[float, float, float] | None = None
+        if args.scale_damp:
+            parts = [float(x.strip()) for x in args.scale_damp.split(",") if x.strip()]
+            if len(parts) != 3:
+                raise ValueError(f"--scale-damp expects 3 comma-separated floats, got {args.scale_damp!r}")
+            damp_vals = (parts[0], parts[1], parts[2])
         for mod in model.modules():
-            if args.disable_f0 and isinstance(mod, SharedLoopBlock):
-                mod.disable_input_injection = True
+            if isinstance(mod, SharedLoopBlock):
+                if args.disable_f0:
+                    mod.disable_input_injection = True
+                if damp_vals is not None:
+                    mod.scale_damp = damp_vals
+                if args.p5_broadcast and not mod.use_p5_broadcast:
+                    import torch.nn as _nn
+
+                    mod.use_p5_broadcast = True
+                    mod.p5_ctx_to_p4 = _nn.Conv2d(mod.channels, mod.channels, 1, bias=True).to(device)
+                    mod.p5_ctx_to_p3 = _nn.Conv2d(mod.channels, mod.channels, 1, bias=True).to(device)
+                    _nn.init.zeros_(mod.p5_ctx_to_p4.weight)
+                    _nn.init.zeros_(mod.p5_ctx_to_p4.bias)
+                    _nn.init.zeros_(mod.p5_ctx_to_p3.weight)
+                    _nn.init.zeros_(mod.p5_ctx_to_p3.bias)
             if args.shared_bn and isinstance(mod, StepPrivateBN):
                 mod.force_shared_bn = True
         if is_main:
-            print(f"[Ablation] disable_f0={args.disable_f0}, shared_bn={args.shared_bn}")
+            print(
+                f"[Ablation/v9] disable_f0={args.disable_f0}, shared_bn={args.shared_bn}, "
+                f"scale_damp={damp_vals}, p5_broadcast={args.p5_broadcast}"
+            )
     if args.freeze_obj:
         head = model.model[-1]
         for attr in ("cv_obj_feat", "cv_obj_out"):
@@ -753,6 +812,14 @@ def main() -> None:
     model.criterion.theta_obj = float(args.unk_theta_obj)
     model.criterion.unk_max_cos_thr = float(args.unk_max_cos_thr)
     model.criterion.hard_neg_focal_gamma = float(args.hard_neg_focal_gamma)
+    model.criterion.lambda_deq = float(args.lambda_deq)
+    model.criterion.deq_rho = float(args.deq_rho)
+    model.criterion.cascade_power = float(args.cascade_power)
+    if is_main and (args.lambda_deq > 0.0 or args.cascade_power > 0.0):
+        print(
+            f"[Ultra-v9] lambda_deq={args.lambda_deq:.3f}, deq_rho={args.deq_rho:.2f}, "
+            f"cascade_power={args.cascade_power:.2f}, p_step4={args.p_step4:.2f}, k_curriculum={args.k_curriculum}"
+        )
     if args.freeze_obj:
         model.criterion.alpha_bg = 0.0
     if is_main and args.sem_neg_ignore_thr > 0.0:
@@ -1027,16 +1094,21 @@ def main() -> None:
                     )
             optimizer.zero_grad(set_to_none=True)
 
-            # DDP-synchronized Stochastic Step Dropout (p_step1 -> K=1) & Test-Time Scaling (p_step3 -> K=3)
+            # DDP-synchronized Stochastic Step Dropout (p_step1 -> K=1) & Test-Time Scaling (K=3, K=4)
             step_k = args.num_steps
-            if (args.p_step1 > 0.0 or args.p_step3 > 0.0) and args.num_steps >= 2:
+            if (args.p_step1 > 0.0 or args.p_step3 > 0.0 or args.p_step4 > 0.0) and args.num_steps >= 2:
                 sampled = args.num_steps
                 if is_main:
+                    ramp = min(1.0, max(0.0, float(epoch) / max(1.0, 0.5 * float(args.epochs)))) if args.k_curriculum else 1.0
+                    eff_p3 = float(args.p_step3) * ramp
+                    eff_p4 = float(args.p_step4) * ramp
                     u_draw = float(torch.rand(1).item())
                     if u_draw < args.p_step1:
                         sampled = 1
-                    elif u_draw < (args.p_step1 + args.p_step3):
+                    elif u_draw < (args.p_step1 + eff_p3):
                         sampled = 3
+                    elif u_draw < (args.p_step1 + eff_p3 + eff_p4):
+                        sampled = 4
                 step_tensor = torch.tensor([sampled], device=device, dtype=torch.int32)
                 if world_size > 1:
                     dist.broadcast(step_tensor, src=0)
