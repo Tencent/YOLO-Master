@@ -166,6 +166,8 @@ def extract_ovd_proposals(
     base_model: LoopDetectionModel,
     imgs: torch.Tensor,
     top_q: int = 64,
+    pooled_text: torch.Tensor | None = None,
+    lang_prop_alpha: float = 0.0,
 ) -> tuple[list[torch.Tensor], torch.Tensor, torch.Tensor]:
     """Run frozen Mode A/B OVD base and return ``(feats [P3,P4,P5], top_boxes_xyxy [B,Q,4], top_obj [B,Q])``."""
     base_model.eval()
@@ -176,7 +178,23 @@ def extract_ovd_proposals(
 
     bs, num_a = obj_probs.shape
     q_eff = min(int(top_q), num_a)
-    top_obj, top_idx = torch.topk(obj_probs.float(), k=q_eff, dim=-1)
+    obj_f = obj_probs.float()
+    sel_score = obj_f
+    if lang_prop_alpha > 0.0 and pooled_text is not None:
+        steps_pred = out.get("steps_pred") or []
+        last_step = steps_pred[-1] if steps_pred else {}
+        emb_src = last_step.get("emb_match")
+        if emb_src is None:
+            emb_src = last_step.get("emb")
+        if emb_src is not None and int(emb_src.shape[-1]) == int(pooled_text.shape[-1]):
+            emb_n = torch.nn.functional.normalize(emb_src.float(), dim=-1)
+            txt_n = torch.nn.functional.normalize(pooled_text.float(), dim=-1).unsqueeze(1)
+            lang_sim = (emb_n * txt_n).sum(dim=-1).clamp(0.0, 1.0)
+            a = float(max(0.0, min(1.0, lang_prop_alpha)))
+            sel_score = obj_f.clamp_min(1e-6).pow(1.0 - a) * (lang_sim + 1e-4).pow(a)
+
+    _, top_idx = torch.topk(sel_score, k=q_eff, dim=-1)
+    top_obj = torch.gather(obj_f, dim=1, index=top_idx)
     boxes_xyxy = xywh2xyxy(dbox_xywh.transpose(1, 2).float())
     top_boxes = torch.gather(boxes_xyxy, dim=1, index=top_idx.unsqueeze(-1).expand(bs, q_eff, 4))
     return feats, top_boxes, top_obj
@@ -194,6 +212,7 @@ def evaluate_v2(
     num_steps: int = 3,
     eval_mode: str = "single",
     imgsz: int = 640,
+    lang_prop_alpha: float = 0.0,
 ) -> dict[str, Any]:
     """Evaluate VL-Loop v2 refiner on REC / G-RefCOCO validation manifest."""
     refiner.eval()
@@ -204,8 +223,10 @@ def evaluate_v2(
 
     for batch in loader:
         imgs = batch["img"].to(device, non_blocking=True)
-        toks, mask, _ = text_encoder.encode_batch(batch["expressions"])
-        feats, p_boxes, p_obj = extract_ovd_proposals(base_model, imgs, top_q=top_q)
+        toks, mask, pooled = text_encoder.encode_batch(batch["expressions"])
+        feats, p_boxes, p_obj = extract_ovd_proposals(
+            base_model, imgs, top_q=top_q, pooled_text=pooled, lang_prop_alpha=lang_prop_alpha
+        )
         out = refiner(
             feats, p_boxes, p_obj, toks, mask, img_h=float(imgsz), img_w=float(imgsz), num_steps=num_steps
         )
@@ -242,6 +263,12 @@ def main() -> None:
     parser.add_argument("--train-manifest", type=Path, required=True)
     parser.add_argument("--val-manifest", type=Path, required=True)
     parser.add_argument("--top-q", type=int, default=64, help="Top-Q object proposals per image (default 64).")
+    parser.add_argument(
+        "--lang-prop-alpha",
+        type=float,
+        default=0.0,
+        help="Mode C v3-a: language-conditioned proposal scoring blend (0=obj only, e.g. 0.35).",
+    )
     parser.add_argument("--hidden-dim", type=int, default=256)
     parser.add_argument("--num-heads", type=int, default=8)
     parser.add_argument("--steps", type=int, default=3, help="Recurrent geometry reasoning hops (default 3).")
@@ -342,8 +369,10 @@ def main() -> None:
         for step, batch in enumerate(train_loader, start=1):
             batch = inject_hard_negative_expressions(batch, neg_prob=args.neg_expr_prob)
             imgs = batch["img"].to(device, non_blocking=True)
-            toks, mask, _ = text_encoder.encode_batch(batch["expressions"])
-            feats, p_boxes, p_obj = extract_ovd_proposals(base_model, imgs, top_q=args.top_q)
+            toks, mask, pooled = text_encoder.encode_batch(batch["expressions"])
+            feats, p_boxes, p_obj = extract_ovd_proposals(
+                base_model, imgs, top_q=args.top_q, pooled_text=pooled, lang_prop_alpha=args.lang_prop_alpha
+            )
             out = ddp_refiner(
                 feats, p_boxes, p_obj, toks, mask, img_h=float(args.imgsz), img_w=float(args.imgsz), num_steps=args.steps
             )
@@ -382,6 +411,7 @@ def main() -> None:
                 num_steps=args.steps,
                 eval_mode=args.eval_mode,
                 imgsz=args.imgsz,
+                lang_prop_alpha=args.lang_prop_alpha,
             )
             log(f"[E{ep + 1:02d} VAL] {json.dumps(metrics)}")
             if metrics["acc_at_05"] > best_acc:
