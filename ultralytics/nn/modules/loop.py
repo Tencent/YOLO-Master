@@ -490,6 +490,13 @@ class SharedLoopBlock(nn.Module):
             if reuse_energy_thresh is None:
                 top_idx = prev_top_idx
                 top_vals = torch.gather(cos_logits, dim=-1, index=top_idx)
+            elif torch.onnx.is_in_onnx_export() or torch.jit.is_tracing():
+                # Static-graph path for ONNX/TensorRT export (no boolean indexing or data-dependent branch).
+                uncertain_mask = (e_cal > float(reuse_energy_thresh)).unsqueeze(-1)  # [B, N, 1]
+                fresh_vals, fresh_idx = torch.topk(cos_logits, k=k, dim=-1)
+                cached_vals = torch.gather(cos_logits, dim=-1, index=prev_top_idx)
+                top_idx = torch.where(uncertain_mask, fresh_idx, prev_top_idx)
+                top_vals = torch.where(uncertain_mask, fresh_vals, cached_vals)
             else:
                 uncertain = e_cal > float(reuse_energy_thresh)  # [B, N]
                 if not bool(uncertain.any()):

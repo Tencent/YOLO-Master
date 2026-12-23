@@ -471,18 +471,28 @@ class LoopTileSparseStage2Wrapper(nn.Module):
         h1_tiles = self._gather_halo_tiles(h1_p3, top_tiles, self.tile_win_loop, halo=self.loop_halo)[
             :, :, lh : lh + ts, lh : lh + ts
         ]
+        use_obj_gate = bool(getattr(lb, "use_step_gates", False)) and fb_maps is not None
+        obj3_tiles = (
+            self._gather_halo_tiles(fb_maps[0][:, 0:1], top_tiles, self.tile_win_loop, halo=self.loop_halo)[
+                :, :, lh : lh + ts, lh : lh + ts
+            ]
+            if use_obj_gate
+            else None
+        )
         delta3 = (1.0 + g3) * d3_tiles + b3
-        gate3 = lb.gates[0](h1_tiles, delta3, step=1)
+        gate3 = lb.gates[0](h1_tiles, delta3, step=1, obj_map=obj3_tiles)
         h2_p3_tiles = h1_tiles + a3 * gate3 * delta3  # [B*K, C, 8, 8]
         h2_p3 = self._scatter_core_tiles(h1_p3.view(bs, ch, n3), h2_p3_tiles, top_tiles).view(bs, ch, h3, w3)
 
         g4, b4, a4 = film_params[1]
         delta4 = (1.0 + g4) * d4 + b4
-        h2_p4 = h1_p4 + a4 * lb.gates[1](h1_p4, delta4, step=1) * delta4
+        obj4 = fb_maps[1][:, 0:1] if use_obj_gate else None
+        h2_p4 = h1_p4 + a4 * lb.gates[1](h1_p4, delta4, step=1, obj_map=obj4) * delta4
 
         g5, b5, a5 = film_params[2]
         delta5 = (1.0 + g5) * d5 + b5
-        h2_p5 = h1_p5 + a5 * lb.gates[2](h1_p5, delta5, step=1) * delta5
+        obj5 = fb_maps[2][:, 0:1] if use_obj_gate else None
+        h2_p5 = h1_p5 + a5 * lb.gates[2](h1_p5, delta5, step=1, obj_map=obj5) * delta5
         h2 = [h2_p3, h2_p4, h2_p5]
 
         # 4. Tile-Sparse P3 Open-Coda: run cv_sem[0], cv_obj[0], cv_box[0] ONLY on [B * K_tiles, C, T+2*ch, T+2*ch]

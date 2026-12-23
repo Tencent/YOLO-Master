@@ -813,6 +813,9 @@ class LoopDetectionModel(DetectionModel):
                 precomputed_sem_obj: list[dict[str, torch.Tensor] | None] = []
                 fb_maps: list[torch.Tensor] | None = None
                 sem_fb_maps: list[torch.Tensor] | None = None
+                prev_top_idx: torch.Tensor | None = None
+                reuse_topk = bool(getattr(loop_block, "reuse_sem_topk_idx", False))
+                reuse_thresh = getattr(loop_block, "sem_fb_m_out", None) if reuse_topk else None
                 k_steps = int(loop_block.num_steps)
                 for step in range(k_steps):
                     h_curr = loop_block.forward_step(h_curr, f0, step=step, feedback=fb_maps, sem_feedback=sem_fb_maps)
@@ -830,13 +833,25 @@ class LoopDetectionModel(DetectionModel):
                                 if (cal_w is not None and not head.training)
                                 else head.get_normalized_prototypes()
                             )
-                            sem_fb_maps = loop_block.build_sem_feedback_maps(
-                                sem_obj=sem_obj_t,
-                                feats=h_curr,
-                                protos=fb_protos,
-                                tau=eff_tau,
-                                text_proj=head.text_proj,
-                            )
+                            if reuse_topk:
+                                sem_fb_maps, prev_top_idx = loop_block.build_sem_feedback_maps(
+                                    sem_obj=sem_obj_t,
+                                    feats=h_curr,
+                                    protos=fb_protos,
+                                    tau=eff_tau,
+                                    text_proj=head.text_proj,
+                                    prev_top_idx=prev_top_idx,
+                                    reuse_energy_thresh=reuse_thresh,
+                                    return_top_idx=True,
+                                )
+                            else:
+                                sem_fb_maps = loop_block.build_sem_feedback_maps(
+                                    sem_obj=sem_obj_t,
+                                    feats=h_curr,
+                                    protos=fb_protos,
+                                    tau=eff_tau,
+                                    text_proj=head.text_proj,
+                                )
                     else:
                         precomputed_sem_obj.append(None)
                 x = {"steps": step_pyramids, "f0": f0, "precomputed_sem_obj": precomputed_sem_obj}

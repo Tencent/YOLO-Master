@@ -26,8 +26,8 @@ def test_fused_dense_soft_gate_scale_bias_and_grad() -> None:
     assert not hasattr(block, "step_pos_gates")
     p3_b, p4_b, p5_b = (g.step_bias for g in block.gates)
     assert p3_b is not None and p4_b is not None and p5_b is not None
-    assert float(p3_b[0]) == 0.0 and float(p4_b[0]) == 0.0 and float(p5_b[0]) == 0.0
-    assert float(p3_b[1]) < float(p4_b[1]) < float(p5_b[1]) == 0.0
+    assert float(p3_b[0].detach()) == 0.0 and float(p4_b[0].detach()) == 0.0 and float(p5_b[0].detach()) == 0.0
+    assert float(p3_b[1].detach()) < float(p4_b[1].detach()) < float(p5_b[1].detach()) == 0.0
 
     out = block(feats, num_steps=2)["steps"]
     loss = sum(t.mean() for step_out in out for t in step_out)
@@ -145,3 +145,30 @@ def test_smoke_forward_backward_with_feedback_and_sem_fb() -> None:
     for p in block.parameters():
         if p.requires_grad:
             assert p.grad is None or torch.isfinite(p.grad).all()
+
+
+def test_step_gate_clone_and_fuse_compat() -> None:
+    """Fused _DenseSoftGate remains intact and numerically matches after clone_and_fuse_loop_for_step."""
+    from ultralytics.engine.exporter_loop import clone_and_fuse_loop_for_step
+
+    torch.manual_seed(4)
+    feats = _make_pyramid(b=1, c=32)
+    fb = [torch.rand(1, 2, f.shape[-2], f.shape[-1]) for f in feats]
+    block = SharedLoopBlock(
+        channels=32,
+        num_steps=2,
+        max_steps=3,
+        num_heads=4,
+        use_feedback=True,
+        use_step_gates=True,
+        scale_step_bias=(-0.6, -0.2, 0.0),
+    ).eval()
+    f0 = block.prepare_anchors(feats)
+    h1_ref = block.forward_step(f0, f0, step=0)
+    h2_ref = block.forward_step(h1_ref, f0, step=1, feedback=fb)
+
+    fused1 = clone_and_fuse_loop_for_step(block, step=1)
+    h2_fused = fused1.forward_step(h1_ref, f0, step=1, feedback=fb)
+    for a, b in zip(h2_ref, h2_fused):
+        assert torch.allclose(a, b, atol=1e-4, rtol=1e-4)
+
