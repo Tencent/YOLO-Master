@@ -43,6 +43,124 @@ from ultralytics.utils.metrics import bbox_iou
 from ultralytics.utils.ops import xywh2xyxy
 
 
+class FrozenHFTextTokenEncoder:
+    """Frozen HuggingFace causal/encoder LLM token extractor (e.g. local Qwen3-0.6B) in bf16/fp16."""
+
+    def __init__(
+        self,
+        ckpt_path: Path,
+        device: torch.device,
+        max_len: int = 48,
+        max_cache: int = 8192,
+    ) -> None:
+        from transformers import AutoModel, AutoTokenizer
+
+        self.device = device
+        self.max_len = int(max_len)
+        self.max_cache = int(max_cache)
+        self._cache: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+        self.tokenizer = AutoTokenizer.from_pretrained(str(ckpt_path), trust_remote_code=True, local_files_only=True)
+        if self.tokenizer.pad_token is None:
+            self.tokenizer.pad_token = self.tokenizer.eos_token
+        dtype = torch.bfloat16 if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float16
+        self.dtype = dtype if device.type == "cuda" else torch.float32
+        self.model = AutoModel.from_pretrained(
+            str(ckpt_path),
+            torch_dtype=self.dtype,
+            trust_remote_code=True,
+            local_files_only=True,
+        ).to(device)
+        self.model.eval()
+        for p in self.model.parameters():
+            p.requires_grad = False
+        self.output_dim = int(self.model.config.hidden_size)
+
+    @torch.no_grad()
+    def encode_batch(self, texts: list[str]) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return ``(tokens [B, L, D], mask [B, L] bool)`` on ``self.device``."""
+        miss = list(dict.fromkeys(t for t in texts if t not in self._cache))
+        if miss:
+            enc = self.tokenizer(
+                miss,
+                padding=True,
+                truncation=True,
+                max_length=self.max_len,
+                return_tensors="pt",
+            ).to(self.device)
+            out = self.model(input_ids=enc["input_ids"], attention_mask=enc["attention_mask"])
+            hidden = out.last_hidden_state.detach()  # [M, L, D]
+            mask = enc["attention_mask"].bool()
+            for i, txt in enumerate(miss):
+                if len(self._cache) >= self.max_cache:
+                    # Simple bounded cache eviction
+                    self._cache.clear()
+                vlen = int(mask[i].sum().item())
+                self._cache[txt] = (hidden[i, : max(1, vlen)].to(dtype=torch.float16).cpu(), mask[i, : max(1, vlen)].cpu())
+
+        seqs = [self._cache[t] for t in texts]
+        max_l = max(int(s[0].shape[0]) for s in seqs)
+        bs = len(seqs)
+        out_t = torch.zeros((bs, max_l, self.output_dim), device=self.device, dtype=torch.float32)
+        out_m = torch.zeros((bs, max_l), device=self.device, dtype=torch.bool)
+        for i, (h_i, m_i) in enumerate(seqs):
+            li = int(h_i.shape[0])
+            out_t[i, :li] = h_i.to(device=self.device, dtype=torch.float32)
+            out_m[i, :li] = m_i.to(device=self.device)
+        return out_t, out_m
+
+
+class VisionDominantDualTextRefiner(torch.nn.Module):
+    """Wraps ``VLLoopV2Refiner`` with a vision-dominant gated projection of auxiliary LLM tokens.
+
+    Keeps the aligned ``MobileCLIP2`` token stream intact and appends gated projected LLM tokens
+    (gate initialized conservatively via ``tanh(0.15)`` so visual grounding leads at step 0 while
+    letting gradients recruit LLM semantics for attribute/reasoning expressions).
+    """
+
+    def __init__(
+        self,
+        refiner: VLLoopV2Refiner,
+        aux_dim: int,
+        text_dim: int,
+        gate_init: float = 0.15,
+    ) -> None:
+        super().__init__()
+        self.refiner = refiner
+        self.aux_proj = torch.nn.Linear(int(aux_dim), int(text_dim), bias=False)
+        self.aux_norm = torch.nn.LayerNorm(int(text_dim))
+        self.aux_gate = torch.nn.Parameter(torch.tensor(float(gate_init)))
+
+    def forward(
+        self,
+        feats: list[torch.Tensor],
+        prop_boxes_xyxy: torch.Tensor,
+        prop_obj: torch.Tensor,
+        text_tokens: torch.Tensor,
+        text_mask: torch.Tensor,
+        *,
+        aux_tokens: torch.Tensor | None = None,
+        aux_mask: torch.Tensor | None = None,
+        img_h: float = 640.0,
+        img_w: float = 640.0,
+        num_steps: int = 3,
+    ) -> dict[str, Any]:
+        if aux_tokens is not None and aux_mask is not None:
+            g = torch.tanh(self.aux_gate).to(dtype=text_tokens.dtype)
+            proj_aux = g * self.aux_norm(self.aux_proj(aux_tokens.to(dtype=self.aux_proj.weight.dtype)))
+            text_tokens = torch.cat([text_tokens, proj_aux.to(dtype=text_tokens.dtype)], dim=1)
+            text_mask = torch.cat([text_mask, aux_mask.to(device=text_mask.device, dtype=text_mask.dtype)], dim=1)
+        return self.refiner(
+            feats,
+            prop_boxes_xyxy,
+            prop_obj,
+            text_tokens,
+            text_mask,
+            img_h=img_h,
+            img_w=img_w,
+            num_steps=num_steps,
+        )
+
+
 def _box_iou_matrix(boxes1: torch.Tensor, boxes2: torch.Tensor) -> torch.Tensor:
     """Pairwise IoU ``[Q, G]`` between ``xyxy`` boxes."""
     if boxes1.numel() == 0 or boxes2.numel() == 0:
@@ -213,6 +331,7 @@ def evaluate_v2(
     eval_mode: str = "single",
     imgsz: int = 640,
     lang_prop_alpha: float = 0.0,
+    aux_text_encoder: FrozenHFTextTokenEncoder | None = None,
 ) -> dict[str, Any]:
     """Evaluate VL-Loop v2 refiner on REC / G-RefCOCO validation manifest."""
     refiner.eval()
@@ -227,9 +346,27 @@ def evaluate_v2(
         feats, p_boxes, p_obj = extract_ovd_proposals(
             base_model, imgs, top_q=top_q, pooled_text=pooled, lang_prop_alpha=lang_prop_alpha
         )
-        out = refiner(
-            feats, p_boxes, p_obj, toks, mask, img_h=float(imgsz), img_w=float(imgsz), num_steps=num_steps
-        )
+        if aux_text_encoder is not None:
+            aux_toks, aux_mask = aux_text_encoder.encode_batch(batch["expressions"])
+            out = refiner(
+                feats,
+                p_boxes,
+                p_obj,
+                toks,
+                mask,
+                aux_tokens=aux_toks,
+                aux_mask=aux_mask,
+                img_h=float(imgsz),
+                img_w=float(imgsz),
+                num_steps=num_steps,
+            )
+            mask_eval = torch.cat([mask, aux_mask.to(device=mask.device, dtype=mask.dtype)], dim=1)
+        else:
+            out = refiner(
+                feats, p_boxes, p_obj, toks, mask, img_h=float(imgsz), img_w=float(imgsz), num_steps=num_steps
+            )
+            mask_eval = mask
+        _ = mask_eval
         probs = out["rec_prob"].float()
         boxes = out["refined_boxes"].float()
         e_prob = out["exist_prob"].float()
@@ -269,6 +406,19 @@ def main() -> None:
         default=0.0,
         help="Mode C v3-a: language-conditioned proposal scoring blend (0=obj only, e.g. 0.35).",
     )
+    parser.add_argument(
+        "--aux-llm-ckpt",
+        type=str,
+        default="",
+        help="Mode C v3-b: optional frozen local HuggingFace LLM path (e.g. Qwen3-0.6B) for vision-dominant dual text.",
+    )
+    parser.add_argument("--aux-llm-maxlen", type=int, default=48, help="Max token length for auxiliary LLM encoder.")
+    parser.add_argument(
+        "--aux-gate-init",
+        type=float,
+        default=0.15,
+        help="Initial tanh gate parameter for auxiliary LLM token stream (vision-dominant).",
+    )
     parser.add_argument("--hidden-dim", type=int, default=256)
     parser.add_argument("--num-heads", type=int, default=8)
     parser.add_argument("--steps", type=int, default=3, help="Recurrent geometry reasoning hops (default 3).")
@@ -302,6 +452,14 @@ def main() -> None:
     tok_enc_mod = CLIPTokenTextEncoder.from_checkpoint(args.text_ckpt, map_location="cpu")
     text_dim = int(tok_enc_mod.output_dim)
     text_encoder = CachedTokenEncoder(tok_enc_mod, device=device, max_cache=500_000)
+    aux_text_encoder: FrozenHFTextTokenEncoder | None = None
+    if str(args.aux_llm_ckpt).strip():
+        aux_text_encoder = FrozenHFTextTokenEncoder(
+            Path(args.aux_llm_ckpt),
+            device=device,
+            max_len=args.aux_llm_maxlen,
+        )
+        log(f"[VL-Loop v3-b] Frozen aux LLM loaded: {args.aux_llm_ckpt} (dim={aux_text_encoder.output_dim})")
 
     base_model = LoopDetectionModel(args.cfg, nc=80, verbose=False)
     base_model.set_loop_steps(2)
@@ -315,13 +473,23 @@ def main() -> None:
         f"feat_ch={feat_ch}, text_dim={text_dim}, top_q={args.top_q}, steps={args.steps}"
     )
 
-    refiner = VLLoopV2Refiner(
+    refiner_core = VLLoopV2Refiner(
         feat_channels=feat_ch,
         text_dim=text_dim,
         hidden_dim=args.hidden_dim,
         num_heads=args.num_heads,
         num_steps=args.steps,
         use_delta_box=True,
+    )
+    refiner: torch.nn.Module = (
+        VisionDominantDualTextRefiner(
+            refiner_core,
+            aux_dim=aux_text_encoder.output_dim,
+            text_dim=text_dim,
+            gate_init=args.aux_gate_init,
+        )
+        if aux_text_encoder is not None
+        else refiner_core
     ).to(device)
     n_train = sum(p.numel() for p in refiner.parameters())
     log(f"[VL-Loop v2] Trainable refiner params: {n_train / 1e6:.2f}M (base 100% frozen)")
@@ -373,16 +541,33 @@ def main() -> None:
             feats, p_boxes, p_obj = extract_ovd_proposals(
                 base_model, imgs, top_q=args.top_q, pooled_text=pooled, lang_prop_alpha=args.lang_prop_alpha
             )
-            out = ddp_refiner(
-                feats, p_boxes, p_obj, toks, mask, img_h=float(args.imgsz), img_w=float(args.imgsz), num_steps=args.steps
-            )
+            if aux_text_encoder is not None:
+                aux_toks, aux_mask = aux_text_encoder.encode_batch(batch["expressions"])
+                out = ddp_refiner(
+                    feats,
+                    p_boxes,
+                    p_obj,
+                    toks,
+                    mask,
+                    aux_tokens=aux_toks,
+                    aux_mask=aux_mask,
+                    img_h=float(args.imgsz),
+                    img_w=float(args.imgsz),
+                    num_steps=args.steps,
+                )
+                loss_mask = torch.cat([mask, aux_mask.to(device=mask.device, dtype=mask.dtype)], dim=1)
+            else:
+                out = ddp_refiner(
+                    feats, p_boxes, p_obj, toks, mask, img_h=float(args.imgsz), img_w=float(args.imgsz), num_steps=args.steps
+                )
+                loss_mask = mask
             loss, st = compute_vl_loop_v2_loss(
                 out,
                 p_boxes,
                 batch["batch_idx"].to(device),
                 batch["bboxes"].to(device),
                 batch["has_target"].to(device),
-                mask,
+                loss_mask,
                 img_h=float(args.imgsz),
                 img_w=float(args.imgsz),
             )
@@ -400,7 +585,17 @@ def main() -> None:
 
         if rank == 0:
             raw_r = ddp_refiner.module if is_ddp else ddp_refiner
-            torch.save({"vl_loop_v2": raw_r.state_dict(), "epoch": ep + 1}, args.save_dir / f"vl_loop_v2_e{ep + 1:02d}.pt")
+            if isinstance(raw_r, VisionDominantDualTextRefiner):
+                ckpt_payload: dict[str, Any] = {
+                    "vl_loop_v2": raw_r.refiner.state_dict(),
+                    "aux_llm_proj": raw_r.aux_proj.state_dict(),
+                    "aux_llm_norm": raw_r.aux_norm.state_dict(),
+                    "aux_llm_gate": raw_r.aux_gate.detach().cpu(),
+                    "epoch": ep + 1,
+                }
+            else:
+                ckpt_payload = {"vl_loop_v2": raw_r.state_dict(), "epoch": ep + 1}
+            torch.save(ckpt_payload, args.save_dir / f"vl_loop_v2_e{ep + 1:02d}.pt")
             metrics = evaluate_v2(
                 base_model,
                 raw_r,
@@ -412,11 +607,15 @@ def main() -> None:
                 eval_mode=args.eval_mode,
                 imgsz=args.imgsz,
                 lang_prop_alpha=args.lang_prop_alpha,
+                aux_text_encoder=aux_text_encoder,
             )
+            if isinstance(raw_r, VisionDominantDualTextRefiner):
+                metrics["aux_gate_tanh"] = float(torch.tanh(raw_r.aux_gate.detach()).item())
             log(f"[E{ep + 1:02d} VAL] {json.dumps(metrics)}")
             if metrics["acc_at_05"] > best_acc:
                 best_acc = metrics["acc_at_05"]
-                torch.save({"vl_loop_v2": raw_r.state_dict(), "epoch": ep + 1, "metrics": metrics}, args.save_dir / "vl_loop_v2_best.pt")
+                ckpt_payload["metrics"] = metrics
+                torch.save(ckpt_payload, args.save_dir / "vl_loop_v2_best.pt")
         if is_ddp:
             dist.barrier()
 
