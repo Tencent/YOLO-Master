@@ -178,8 +178,8 @@ def main() -> None:
             imgs = imgs.to(device, non_blocking=True)
             with torch.amp.autocast(device_type=device.type, dtype=torch.float16, enabled=(device.type == "cuda")):
                 f0 = backbone(imgs)
-                loop_out = loop_block(f0, text_prototypes=head.get_normalized_prototypes(), head=head)
-            steps: list[list[torch.Tensor]] = [f0] + list(loop_out["steps"])
+                loop_out = loop_block(f0, num_steps=args.max_steps)
+            steps: list[list[torch.Tensor]] = [loop_out["f0"]] + list(loop_out["steps"])
             for t in range(min(len(steps), args.max_steps + 1)):
                 for s_idx, s_name in enumerate(("p3", "p4", "p5")):
                     if s_idx < len(steps[t]):
