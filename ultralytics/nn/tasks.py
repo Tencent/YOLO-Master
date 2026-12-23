@@ -11,6 +11,7 @@ from pathlib import Path
 
 import torch
 import torch.nn as nn
+from torch.nn.modules.batchnorm import _NormBase
 
 from ultralytics.nn.autobackend import check_class_names
 from ultralytics.nn.mixture_registry import (
@@ -240,15 +241,41 @@ class BaseModel(torch.nn.Module):
             return module(inputs)
         if not any(True for _ in module.parameters()):
             return module(inputs)
+        forward = self._keep_norm_stats_on_recompute(module)
         if isinstance(inputs, list):
 
             def wrapper(*args):
-                output = module(list(args))
+                output = forward(list(args))
                 return tuple(output) if isinstance(output, list) else output
 
             output = torch.utils.checkpoint.checkpoint(wrapper, *inputs, use_reentrant=False)
             return list(output) if isinstance(output, tuple) else output
-        return torch.utils.checkpoint.checkpoint(module, inputs, use_reentrant=False)
+        return torch.utils.checkpoint.checkpoint(forward, inputs, use_reentrant=False)
+
+    @staticmethod
+    def _keep_norm_stats_on_recompute(module):
+        """Return a forward callable for one checkpoint whose recomputations leave running norm statistics unchanged."""
+        norms = [m for m in module.modules() if isinstance(m, _NormBase) and m.training and m.track_running_stats]
+        # torch.compile already applies the stats update once and cannot trace the stateful callable below
+        if not norms or getattr(getattr(torch, "compiler", None), "is_compiling", bool)():
+            return module
+        recompute = False
+
+        def forward(inputs):
+            nonlocal recompute
+            if not recompute:
+                recompute = True
+                return module(inputs)
+            buffers = [(m, dict(m._buffers)) for m in norms]
+            try:
+                for m, original in buffers:
+                    m._buffers.update({k: v.clone() for k, v in original.items() if v is not None})
+                return module(inputs)
+            finally:  # also reached when checkpoint stops the recomputation early by raising
+                for m, original in buffers:
+                    m._buffers.update(original)
+
+        return forward
 
     @staticmethod
     def _has_moe_aux_registry_module(module):
