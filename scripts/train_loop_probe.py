@@ -48,16 +48,18 @@ from ultralytics.utils.torch_utils import ModelEMA
 def _setup_ddp() -> tuple[int, int, int, torch.device]:
     """Initialize DDP if launched via ``torchrun``; otherwise run single-GPU/CPU."""
     if "RANK" in os.environ and "WORLD_SIZE" in os.environ:
+        from datetime import timedelta
+
         rank = int(os.environ["RANK"])
         local_rank = int(os.environ["LOCAL_RANK"])
         world_size = int(os.environ["WORLD_SIZE"])
         backend = "nccl" if torch.cuda.is_available() else "gloo"
-        dist.init_process_group(backend=backend)
         if torch.cuda.is_available():
             torch.cuda.set_device(local_rank)
             device = torch.device(f"cuda:{local_rank}")
         else:
             device = torch.device("cpu")
+        dist.init_process_group(backend=backend, timeout=timedelta(minutes=120))
         return rank, local_rank, world_size, device
     device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     return 0, 0, 1, device
