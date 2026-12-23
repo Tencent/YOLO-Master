@@ -706,6 +706,14 @@ def main() -> None:
     hyp.imgsz = args.imgsz
 
     per_gpu_batch = max(1, args.batch // world_size)
+    # Optional fast-path when labels.cache was already pre-verified externally (avoids 5.84M VePFS stat() per rank).
+    trust_hash = os.environ.get("YOLO_TRUST_CACHE_HASH", "").strip()
+    if trust_hash:
+        import ultralytics.data.dataset as _uds
+
+        _uds.get_hash = lambda _paths, _h=trust_hash: _h
+        if is_main:
+            print(f"[CacheFast] Trusting pre-verified labels.cache hash={trust_hash[:12]} (skipping stat loop).")
     # Build/load dataset cache strictly on rank 0 first to avoid 8-rank race/deadlock on VePFS.
     if world_size > 1 and not is_main:
         dist.barrier()
