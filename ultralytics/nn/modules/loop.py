@@ -229,20 +229,62 @@ class StepPrivateDWBlock(nn.Module):
 
 
 class _DenseSoftGate(nn.Module):
-    """Regular dense spatial-channel soft gate (zero sparse-indexing overhead)."""
+    """Regular dense spatial-channel soft gate (zero sparse-indexing overhead).
 
-    def __init__(self, c: int, max_steps: int = 3) -> None:
+    Optionally fuses a lightweight 3x3 depthwise spatial-context residual and per-scale
+    step bias (modulated by background mask ``1 - obj_map`` when objectness feedback is
+    available) so repeated iterations damp background drift without suppressing small objects.
+    """
+
+    def __init__(
+        self,
+        c: int,
+        max_steps: int = 3,
+        use_dw_ctx: bool = False,
+        step_bias_init: float = 0.0,
+    ) -> None:
         """Initialize dense soft gate producing values in ``(0, 1)``."""
         super().__init__()
+        self.max_steps = max(1, int(max_steps))
         c_mid = max(c // 4, 32)
         self.reduce = SharedConvStepPrivateBN(c * 2, c_mid, k=1, max_steps=max_steps, act=True)
+        if use_dw_ctx:
+            self.dw_ctx: nn.Conv2d | None = nn.Conv2d(c_mid, c_mid, 3, padding=1, groups=c_mid, bias=True)
+            nn.init.zeros_(self.dw_ctx.weight)
+            nn.init.zeros_(self.dw_ctx.bias)
+            bias_init = torch.zeros(self.max_steps)
+            if self.max_steps > 1:
+                bias_init[1:] = float(step_bias_init)
+            self.step_bias: nn.Parameter | None = nn.Parameter(bias_init)
+        else:
+            self.dw_ctx = None
+            self.step_bias = None
         self.gate = nn.Conv2d(c_mid, c, kernel_size=1, bias=True)
         nn.init.zeros_(self.gate.weight)
         nn.init.zeros_(self.gate.bias)
 
-    def forward(self, h_prev: torch.Tensor, delta_h: torch.Tensor, step: int = 0) -> torch.Tensor:
-        """Compute dense soft gate ``sigmoid(Gate([h_prev, delta_h]))``."""
-        return torch.sigmoid(self.gate(self.reduce(torch.cat([h_prev, delta_h], dim=1), step=step)))
+    def forward(
+        self,
+        h_prev: torch.Tensor,
+        delta_h: torch.Tensor,
+        step: int = 0,
+        obj_map: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Compute dense soft gate ``sigmoid(Gate([h_prev, delta_h]) + step_bias * bg_mask)``."""
+        x = self.reduce(torch.cat([h_prev, delta_h], dim=1), step=step)
+        if self.dw_ctx is not None:
+            x = x + self.dw_ctx(x)
+        logits = self.gate(x)
+        if self.step_bias is not None:
+            step_idx = min(max(int(step), 0), self.max_steps - 1)
+            bias = self.step_bias[step_idx].to(dtype=logits.dtype)
+            if obj_map is not None:
+                # Damp primarily background cells (obj -> 0); keep foreground/object refinement open.
+                bg_mask = 1.0 - obj_map.to(device=logits.device, dtype=logits.dtype).clamp(0.0, 1.0)
+                logits = logits + bias * bg_mask
+            else:
+                logits = logits + bias
+        return torch.sigmoid(logits)
 
 
 class SharedLoopBlock(nn.Module):
@@ -268,6 +310,7 @@ class SharedLoopBlock(nn.Module):
         scale_damp: tuple[float, float, float] | None = None,
         use_p5_broadcast: bool = False,
         use_step_gates: bool = False,
+        scale_step_bias: tuple[float, float, float] = (-0.6, -0.2, 0.0),
         reuse_sem_topk_idx: bool = False,
         ch: list[int] | tuple[int, ...] | None = None,
     ) -> None:
@@ -309,23 +352,10 @@ class SharedLoopBlock(nn.Module):
         else:
             self.p5_ctx_to_p4 = None
             self.p5_ctx_to_p3 = None
-        # Per-iteration independent per-position gates (Gated Progressive Updates)
-        # and sparse Top-K category index reuse across loop steps (default off for backward compatibility).
+        # Fused scale-aware step gate bias & DW spatial context inside _DenseSoftGate (default off).
         self.use_step_gates: bool = bool(use_step_gates)
+        self.scale_step_bias: tuple[float, float, float] = tuple(float(v) for v in scale_step_bias)
         self.reuse_sem_topk_idx: bool = bool(reuse_sem_topk_idx)
-        if self.use_step_gates:
-            self.step_pos_gates: nn.ModuleList | None = nn.ModuleList(
-                nn.ModuleList(nn.Conv2d(self.channels, 1, 1, bias=True) for _ in range(3))
-                for _ in range(self.max_steps)
-            )
-            for s_idx, scale_convs in enumerate(self.step_pos_gates):
-                # First pass conservative-open (~0.73), subsequent passes tighter (~0.38) to prevent norm blowup.
-                init_bias = 1.0 if s_idx == 0 else -0.5
-                for conv in scale_convs:
-                    nn.init.zeros_(conv.weight)
-                    nn.init.constant_(conv.bias, init_bias)
-        else:
-            self.step_pos_gates = None
 
         # Optional 1x1 alignment if Prelude outputs differ from unified channel width C.
         if ch is not None and any(int(ci) != self.channels for ci in ch):
@@ -362,7 +392,15 @@ class SharedLoopBlock(nn.Module):
 
         # 4. Step Modulation (FiLM / AdaLN-Zero) and Dense Soft Gates.
         self.step_film = StepFiLM(self.channels, num_scales=3, embed_dim=64)
-        self.gates = nn.ModuleList(_DenseSoftGate(self.channels, max_steps=self.max_steps) for _ in range(3))
+        self.gates = nn.ModuleList(
+            _DenseSoftGate(
+                self.channels,
+                max_steps=self.max_steps,
+                use_dw_ctx=self.use_step_gates,
+                step_bias_init=self.scale_step_bias[i] if self.use_step_gates else 0.0,
+            )
+            for i in range(3)
+        )
 
         # 5. Optional V2 Closed-Loop Predictive-Coding Feedback: injects [sg(O^(t-1)), sg(E^(t-1))]
         #    via zero-initialized 1x1 Conv (<0.01G FLOPs) for smooth warm-start from V1 checkpoints.
@@ -411,7 +449,10 @@ class SharedLoopBlock(nn.Module):
         tau: torch.Tensor | float = 16.0,
         text_proj: nn.Module | None = None,
         top_k: int = 4,
-    ) -> list[torch.Tensor]:
+        prev_top_idx: torch.Tensor | None = None,
+        reuse_energy_thresh: float | None = None,
+        return_top_idx: bool = False,
+    ) -> list[torch.Tensor] | tuple[list[torch.Tensor], torch.Tensor]:
         """Compute low-rank folded, manifold-gated tangent semantic residual maps ``[B, r+2, H_l, W_l]``.
 
         Algebraic equivalence:
@@ -435,20 +476,35 @@ class SharedLoopBlock(nn.Module):
         gate = (o_prev * torch.sigmoid(self.sem_fb_beta * (self.sem_fb_m_out - e_cal))).unsqueeze(-1)  # [B, N, 1]
 
         # 2. Top-K hypothesis distribution & exact inner product <V_i, W_hat_i> from cos_logits / tau
+        #    When prev_top_idx is passed explicitly (scoped to a single forward pass, zero cross-image
+        #    leakage), reuse cached Top-K for confident cells (e_cal <= reuse_energy_thresh) and refresh
+        #    uncertain cells (e.g. P3 small objects / ambiguous boundaries).
         k = min(int(top_k), nc)
-        cached_idx = self._sem_fb_cache.get("last_top_idx") if self.reuse_sem_topk_idx else None
-        if (
-            self.reuse_sem_topk_idx
-            and isinstance(cached_idx, torch.Tensor)
-            and cached_idx.shape == (cos_logits.shape[0], cos_logits.shape[1], k)
-            and cached_idx.device == cos_logits.device
-        ):
-            top_idx = cached_idx
-            top_vals = torch.gather(cos_logits, dim=-1, index=top_idx)
+        can_reuse = (
+            prev_top_idx is not None
+            and prev_top_idx.shape == (cos_logits.shape[0], cos_logits.shape[1], k)
+            and prev_top_idx.device == cos_logits.device
+        )
+        if can_reuse:
+            assert prev_top_idx is not None
+            if reuse_energy_thresh is None:
+                top_idx = prev_top_idx
+                top_vals = torch.gather(cos_logits, dim=-1, index=top_idx)
+            else:
+                uncertain = e_cal > float(reuse_energy_thresh)  # [B, N]
+                if not bool(uncertain.any()):
+                    top_idx = prev_top_idx
+                    top_vals = torch.gather(cos_logits, dim=-1, index=top_idx)
+                elif bool(uncertain.all()):
+                    top_vals, top_idx = torch.topk(cos_logits, k=k, dim=-1)
+                else:
+                    top_idx = prev_top_idx.clone()
+                    top_vals = torch.gather(cos_logits, dim=-1, index=top_idx)
+                    u_vals, u_idx = torch.topk(cos_logits[uncertain], k=k, dim=-1)
+                    top_idx[uncertain] = u_idx
+                    top_vals[uncertain] = u_vals
         else:
             top_vals, top_idx = torch.topk(cos_logits, k=k, dim=-1)  # [B, N, k]
-            if self.reuse_sem_topk_idx:
-                self._sem_fb_cache["last_top_idx"] = top_idx.detach()
         top_probs = torch.softmax(top_vals, dim=-1)  # [B, N, k]
         dot_vw = (top_probs * (top_vals / tau_f)).sum(dim=-1, keepdim=True)  # [B, N, 1] == <V_i, W_hat_i>
 
@@ -526,6 +582,8 @@ class SharedLoopBlock(nn.Module):
             n_l = h_l * w_l
             sem_maps.append(packet[:, :, offset : offset + n_l].view(bs, ch_fb, h_l, w_l))
             offset += n_l
+        if return_top_idx:
+            return sem_maps, top_idx.detach()
         return sem_maps
 
     def prepare_anchors(self, feats: list[torch.Tensor]) -> list[torch.Tensor]:
@@ -595,14 +653,15 @@ class SharedLoopBlock(nn.Module):
         # 3. Step-conditioned FiLM modulation + dense soft-gated residual update
         film_params = self.step_film(step, device=h3.device, dtype=h3.dtype)
         damp = self.scale_damp if (self.scale_damp is not None and step >= 1) else None
-        step_idx = min(max(int(step), 0), self.max_steps - 1)
         h_next: list[torch.Tensor] = []
         for idx, (h_s, d_s, (gamma, beta, alpha)) in enumerate(zip((h3, h4, h5), (d3, d4, d5), film_params)):
             delta = (1.0 + gamma) * d_s + beta
-            gate = self.gates[idx](h_s, delta, step=step)
-            if self.step_pos_gates is not None:
-                pos_gate = torch.sigmoid(self.step_pos_gates[step_idx][idx](delta))
-                gate = gate * pos_gate
+            obj_map = (
+                feedback[idx][:, 0:1]
+                if (self.use_step_gates and feedback is not None and feedback[idx].shape[1] >= 1)
+                else None
+            )
+            gate = self.gates[idx](h_s, delta, step=step, obj_map=obj_map)
             step_scale = float(damp[idx]) if damp is not None else 1.0
             h_next.append(h_s + (alpha * step_scale) * gate * delta)
         return h_next
