@@ -557,6 +557,36 @@ def test_gradient_checkpointing_skips_moe_registry_modules(monkeypatch):
     assert router_weight.grad is not None and router_weight.grad.abs().sum() > 0
 
 
+@pytest.mark.parametrize("list_input", [False, True])
+@pytest.mark.parametrize("momentum", [0.03, None])
+def test_gradient_checkpointing_updates_batchnorm_stats_once(list_input, momentum):
+    """Checkpointed training must leave the same BatchNorm state as eager training (issue #262)."""
+    from ultralytics.nn.modules import Concat, Conv
+    from ultralytics.nn.tasks import BaseModel
+
+    torch.manual_seed(0)
+    eager = (nn.Sequential(Concat(), Conv(6, 8, 3)) if list_input else Conv(3, 8, 3)).train()
+    next(m for m in eager.modules() if isinstance(m, nn.BatchNorm2d)).momentum = momentum
+    checked = copy.deepcopy(eager)
+    base = BaseModel()
+    buffer_ids = [id(b) for b in checked.buffers()]
+
+    for _ in range(3):
+        x = torch.randn(2, 3, 8, 8, requires_grad=True)
+        inputs = [x, x * 2] if list_input else x
+        expected, actual = eager(inputs), base._apply_checkpointing(checked, inputs)
+        torch.testing.assert_close(actual, expected)
+        expected.square().mean().backward(retain_graph=True)
+        for _ in range(2):  # every backward recomputes the forward again
+            actual.square().mean().div(2).backward(retain_graph=True)
+
+    for p, q in zip(eager.parameters(), checked.parameters()):
+        torch.testing.assert_close(q.grad, p.grad)
+    for p, q in zip(eager.buffers(), checked.buffers()):
+        assert torch.equal(q, p)
+    assert [id(b) for b in checked.buffers()] == buffer_ids
+
+
 def test_controller_balance_loss_grad_reaches_router():
     """rev7 C1: balance loss gradient must flow to the router (was broken).
 
