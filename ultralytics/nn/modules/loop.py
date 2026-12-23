@@ -267,6 +267,8 @@ class SharedLoopBlock(nn.Module):
         sem_fb_rank: int = 64,
         scale_damp: tuple[float, float, float] | None = None,
         use_p5_broadcast: bool = False,
+        use_step_gates: bool = False,
+        reuse_sem_topk_idx: bool = False,
         ch: list[int] | tuple[int, ...] | None = None,
     ) -> None:
         """Initialize SharedLoopBlock with asymmetric scale operators and Step-Private BN."""
@@ -307,6 +309,23 @@ class SharedLoopBlock(nn.Module):
         else:
             self.p5_ctx_to_p4 = None
             self.p5_ctx_to_p3 = None
+        # Per-iteration independent per-position gates (Gated Progressive Updates)
+        # and sparse Top-K category index reuse across loop steps (default off for backward compatibility).
+        self.use_step_gates: bool = bool(use_step_gates)
+        self.reuse_sem_topk_idx: bool = bool(reuse_sem_topk_idx)
+        if self.use_step_gates:
+            self.step_pos_gates: nn.ModuleList | None = nn.ModuleList(
+                nn.ModuleList(nn.Conv2d(self.channels, 1, 1, bias=True) for _ in range(3))
+                for _ in range(self.max_steps)
+            )
+            for s_idx, scale_convs in enumerate(self.step_pos_gates):
+                # First pass conservative-open (~0.73), subsequent passes tighter (~0.38) to prevent norm blowup.
+                init_bias = 1.0 if s_idx == 0 else -0.5
+                for conv in scale_convs:
+                    nn.init.zeros_(conv.weight)
+                    nn.init.constant_(conv.bias, init_bias)
+        else:
+            self.step_pos_gates = None
 
         # Optional 1x1 alignment if Prelude outputs differ from unified channel width C.
         if ch is not None and any(int(ci) != self.channels for ci in ch):
@@ -417,7 +436,19 @@ class SharedLoopBlock(nn.Module):
 
         # 2. Top-K hypothesis distribution & exact inner product <V_i, W_hat_i> from cos_logits / tau
         k = min(int(top_k), nc)
-        top_vals, top_idx = torch.topk(cos_logits, k=k, dim=-1)  # [B, N, k]
+        cached_idx = self._sem_fb_cache.get("last_top_idx") if self.reuse_sem_topk_idx else None
+        if (
+            self.reuse_sem_topk_idx
+            and isinstance(cached_idx, torch.Tensor)
+            and cached_idx.shape == (cos_logits.shape[0], cos_logits.shape[1], k)
+            and cached_idx.device == cos_logits.device
+        ):
+            top_idx = cached_idx
+            top_vals = torch.gather(cos_logits, dim=-1, index=top_idx)
+        else:
+            top_vals, top_idx = torch.topk(cos_logits, k=k, dim=-1)  # [B, N, k]
+            if self.reuse_sem_topk_idx:
+                self._sem_fb_cache["last_top_idx"] = top_idx.detach()
         top_probs = torch.softmax(top_vals, dim=-1)  # [B, N, k]
         dot_vw = (top_probs * (top_vals / tau_f)).sum(dim=-1, keepdim=True)  # [B, N, 1] == <V_i, W_hat_i>
 
@@ -564,10 +595,14 @@ class SharedLoopBlock(nn.Module):
         # 3. Step-conditioned FiLM modulation + dense soft-gated residual update
         film_params = self.step_film(step, device=h3.device, dtype=h3.dtype)
         damp = self.scale_damp if (self.scale_damp is not None and step >= 1) else None
+        step_idx = min(max(int(step), 0), self.max_steps - 1)
         h_next: list[torch.Tensor] = []
         for idx, (h_s, d_s, (gamma, beta, alpha)) in enumerate(zip((h3, h4, h5), (d3, d4, d5), film_params)):
             delta = (1.0 + gamma) * d_s + beta
             gate = self.gates[idx](h_s, delta, step=step)
+            if self.step_pos_gates is not None:
+                pos_gate = torch.sigmoid(self.step_pos_gates[step_idx][idx](delta))
+                gate = gate * pos_gate
             step_scale = float(damp[idx]) if damp is not None else 1.0
             h_next.append(h_s + (alpha * step_scale) * gate * delta)
         return h_next
