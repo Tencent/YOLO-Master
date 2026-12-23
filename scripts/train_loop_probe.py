@@ -704,9 +704,14 @@ def main() -> None:
     hyp.imgsz = args.imgsz
 
     per_gpu_batch = max(1, args.batch // world_size)
+    # Build/load dataset cache strictly on rank 0 first to avoid 8-rank race/deadlock on VePFS.
+    if world_size > 1 and not is_main:
+        dist.barrier()
     train_dataset = build_yolo_dataset(
         cfg=hyp, img_path=data_dict["train"], batch=per_gpu_batch, data=data_dict, mode="train", rect=False, stride=32
     )
+    if world_size > 1 and is_main:
+        dist.barrier()
     train_loader = build_dataloader(train_dataset, batch=per_gpu_batch, workers=args.workers, shuffle=True, rank=rank)
 
     val_loader = None
