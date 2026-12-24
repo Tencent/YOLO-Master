@@ -819,9 +819,14 @@ def main() -> None:
     if args.text_prototypes:
         proto_blob = torch.load(args.text_prototypes, map_location="cpu", weights_only=False)
         text_emb = proto_blob["embeddings"] if isinstance(proto_blob, dict) else proto_blob
-        if text_emb.shape[0] != nc:
+        if text_emb.shape[0] < nc:
             raise ValueError(
-                f"Text prototype count ({text_emb.shape[0]}) != dataset nc ({nc}) in {args.text_prototypes}"
+                f"Text prototype count ({text_emb.shape[0]}) < dataset nc ({nc}) in {args.text_prototypes}"
+            )
+        if text_emb.shape[0] > nc and is_main:
+            print(
+                f"[SuperOntology] Expanding negative vocabulary pool: {nc:,} positive-grounded -> "
+                f"{text_emb.shape[0]:,} total prototypes."
             )
         model.model[-1].set_text_prototypes(text_emb.to(device))
         if is_main:
