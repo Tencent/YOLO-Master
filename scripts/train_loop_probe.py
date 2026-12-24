@@ -402,6 +402,12 @@ def main() -> None:
         default="",
         help="Optional OpenGround-v3 tar shard manifest (.jsonl/.parquet); bypasses train.txt and labels.cache.",
     )
+    parser.add_argument(
+        "--ontology-dag",
+        type=str,
+        default="",
+        help="Optional HierarchicalOntologyMask DAG JSON path (e.g. super_ontology_50k_dag.json).",
+    )
     parser.add_argument("--obj-neg-mode", type=str, default="loop_geo", choices=["loop_geo", "ema_soft", "bce"])
     parser.add_argument("--num-steps", type=int, default=2, help="Loop steps K (1 for B1, 2 for Ours-F).")
     parser.add_argument("--epochs", type=int, default=100)
@@ -848,6 +854,10 @@ def main() -> None:
     model.criterion.cls_neg_exempt = bool(args.cls_neg_exempt)
     model.criterion.pseudo_pos_enabled = bool(args.pseudo_pos)
     model.criterion.sem_neg_ignore_thr = float(args.sem_neg_ignore_thr)
+    if args.ontology_dag:
+        model.criterion.set_ontology_dag(args.ontology_dag, cos_ignore_thr=float(args.sem_neg_ignore_thr))
+        if is_main:
+            print(f"[OpenGround-v3] Attached HierarchicalOntologyMask DAG: {args.ontology_dag}")
     model.criterion.theta_obj = float(args.unk_theta_obj)
     model.criterion.unk_max_cos_thr = float(args.unk_max_cos_thr)
     model.criterion.hard_neg_focal_gamma = float(args.hard_neg_focal_gamma)
