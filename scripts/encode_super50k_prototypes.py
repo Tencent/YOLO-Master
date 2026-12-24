@@ -42,6 +42,8 @@ def main() -> None:
     )
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    import clip
+
     enc = CLIPTokenTextEncoder.from_checkpoint(args.text_ckpt, map_location="cpu").to(device)
     enc.eval()
 
@@ -50,7 +52,8 @@ def main() -> None:
     with torch.no_grad():
         for i in range(0, len(new_names), bs):
             prompts = [f"a photo of {n}" for n in new_names[i : i + bs]]
-            _, _, pooled = enc.encode(prompts)
+            tok_ids = clip.tokenize(prompts, truncate=True).to(device)
+            _, _, pooled = enc(tok_ids)
             new_chunks.append(F.normalize(pooled.float(), dim=-1).cpu())
             if (i // bs) % 10 == 0 or i + bs >= len(new_names):
                 print(f"  encoded {min(i + bs, len(new_names)):,}/{len(new_names):,}", flush=True)
