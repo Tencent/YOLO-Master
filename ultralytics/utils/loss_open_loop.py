@@ -130,6 +130,8 @@ class OpenLoopLoss(nn.Module):
         self.pseudo_pos_start_ratio: float = 0.80
         self.max_pseudo_pos_per_img: int = 3
         self.sem_neg_ignore_thr: float = 0.0  # Ignore negative cls BCE when cos(proto_pos, proto_neg) > thr (e.g. 0.82)
+        self.ontology_dag_mask: Any = None  # Optional HierarchicalOntologyMask for DAG ancestor/descendant masking
+        self.use_soft_label_weights: bool = False  # Optional OpenGround-v3 6-column soft pseudo-label weighting
         self.unk_max_cos_thr: float = 0.0  # Semantic safety gate for L_open unknown mining (e.g. 0.25 in Mode B+A)
         self.hard_neg_focal_gamma: float = 0.0  # Optional asymmetric focal exponent on negative cls targets (e.g. 0.5)
 
@@ -336,15 +338,44 @@ class OpenLoopLoss(nn.Module):
         off_diag = sim[eye_mask]
         return F.relu(off_diag - self.m_proto).pow(2).mean()
 
+    def set_ontology_dag(self, dag_json_path: str, total_classes: int | None = None, cos_ignore_thr: float | None = None) -> None:
+        """Attach a ``HierarchicalOntologyMask`` loaded from a DAG JSON file (for OpenGround-v3)."""
+        import json
+
+        from ultralytics.utils.hierarchical_ontology import HierarchicalOntologyMask
+
+        with open(dag_json_path, "r", encoding="utf-8") as f:
+            blob = json.load(f)
+        nc_dag = int(total_classes if total_classes is not None else blob.get("total_nc", self.nc))
+        raw_parents = blob.get("parents", {})
+        parents = {int(k): [int(p) for p in v] for k, v in raw_parents.items()}
+        if cos_ignore_thr is not None:
+            self.sem_neg_ignore_thr = float(cos_ignore_thr)
+        self.ontology_dag_mask = HierarchicalOntologyMask(
+            num_classes=nc_dag,
+            parents=parents,
+            max_ancestor_hops=3,
+            max_descendant_hops=2,
+        )
+
     @torch.no_grad()
     def _build_sem_conflict_matrix(self, prototypes: torch.Tensor) -> torch.Tensor | None:
-        """Build `[M, M]` float mask of off-diagonal near-synonym pairs with cosine > ``sem_neg_ignore_thr``."""
+        """Build ``[M, M]`` float mask of near-synonym pairs (cos > thr) unioned with optional DAG ancestry."""
         thr = float(self.sem_neg_ignore_thr)
-        if thr <= 0.0 or thr >= 1.0 or prototypes.ndim != 2 or prototypes.shape[0] <= 1:
+        has_cos = 0.0 < thr < 1.0 and prototypes.ndim == 2 and prototypes.shape[0] > 1
+        has_dag = self.ontology_dag_mask is not None and prototypes.ndim == 2 and prototypes.shape[0] > 1
+        if not has_cos and not has_dag:
             return None
+        if has_dag and self.ontology_dag_mask.num_classes == int(prototypes.shape[0]):
+            conflict = self.ontology_dag_mask.build_conflict_matrix(
+                device=prototypes.device,
+                prototypes=prototypes if has_cos else None,
+                sem_neg_ignore_thr=thr if has_cos else 0.0,
+            )
+            conflict.fill_diagonal_(False)
+            return conflict if bool(conflict.any().item()) else None
         w = F.normalize(prototypes.detach().float(), dim=-1)
-        sim = torch.matmul(w, w.t())
-        conflict = sim > thr
+        conflict = torch.matmul(w, w.t()) > thr
         conflict.fill_diagonal_(False)
         if not bool(conflict.any().item()):
             return None
