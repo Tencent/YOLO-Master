@@ -688,7 +688,11 @@ class SharedLoopBlock(nn.Module):
                 upd = upd * self.high_step_alpha[hi_idx, idx].to(dtype=upd.dtype)
             if self.res_clamp > 0.0:
                 c_val = float(self.res_clamp)
-                h_next.append((h_s.float() + upd.float().clamp(-c_val, c_val)).to(dtype=h_s.dtype))
+                upd_safe = torch.nan_to_num(upd.float(), nan=0.0, posinf=c_val, neginf=-c_val).clamp(-c_val, c_val)
+                acc = h_s.float() + upd_safe
+                if h_s.dtype == torch.float16:
+                    acc = acc.clamp(-65000.0, 65000.0)
+                h_next.append(acc.to(dtype=h_s.dtype))
             else:
                 h_next.append(h_s + upd)
         return h_next
