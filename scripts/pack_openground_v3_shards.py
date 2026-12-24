@@ -1,16 +1,21 @@
 #!/usr/bin/env python3
 """Pack loose YOLO image/label lists into OpenGround-v3 sequential tar shards + Parquet/JSONL manifest.
 
+Supports multi-process shard-level parallelism (``--workers 16``) with zero lock contention:
+each worker independently reads a slice of ``samples_per_shard`` paths and writes one complete
+``.tar`` shard directly to disk.
+
 Example:
     python scripts/pack_openground_v3_shards.py \
         --train-txt /comp_robot/home/xu.lin/datasets/super18k_openground_2m7_v2/train.txt \
         --out-dir /comp_robot/home/xu.lin/datasets/openground_v3_shards \
-        --samples-per-shard 2048 --manifest-format parquet
+        --samples-per-shard 2048 --workers 16 --manifest-format parquet
 """
 
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +31,30 @@ def _img_to_label_path(img_path: str) -> Path:
     return Path(lbl_str).with_suffix(".txt")
 
 
+def _pack_one_shard(task: tuple[int, list[str], str]) -> dict[str, Any]:
+    """Worker function: pack one slice of image paths into a single sequential ``.tar`` shard."""
+    shard_idx, img_paths, shards_dir_str = task
+    shards_dir = Path(shards_dir_str)
+    buffer: list[tuple[str, bytes, str, str, dict[str, Any] | None]] = []
+    missing = 0
+    for im_str in img_paths:
+        im_p = Path(im_str)
+        if not im_p.exists():
+            missing += 1
+            continue
+        lb_p = _img_to_label_path(im_str)
+        lbl_txt = lb_p.read_text(encoding="utf-8", errors="ignore") if lb_p.exists() else ""
+        key = f"{shard_idx:05d}_{len(buffer):06d}_{im_p.stem}"
+        buffer.append((key, im_p.read_bytes(), im_p.suffix or ".jpg", lbl_txt, {"src": im_str}))
+    if not buffer:
+        return {"shard_idx": shard_idx, "shard": "", "num_samples": 0, "num_boxes": 0, "bytes": 0, "missing": missing}
+    shard_path = shards_dir / f"openground_v3_{shard_idx:05d}.tar"
+    summary = write_tar_shard(shard_path, buffer)
+    summary["shard_idx"] = shard_idx
+    summary["missing"] = missing
+    return summary
+
+
 def main() -> None:
     """CLI entrypoint to pack a train.txt file list into OpenGround-v3 shards."""
     parser = argparse.ArgumentParser(description="Pack YOLO image/label lists into sequential OpenGround-v3 shards.")
@@ -33,6 +62,7 @@ def main() -> None:
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--samples-per-shard", type=int, default=2048)
     parser.add_argument("--max-samples", type=int, default=0, help="Optional cap for quick dry-run packing.")
+    parser.add_argument("--workers", type=int, default=1, help="Number of parallel shard-packing worker processes.")
     parser.add_argument("--manifest-format", type=str, default="parquet", choices=["parquet", "jsonl"])
     args = parser.parse_args()
 
@@ -40,49 +70,66 @@ def main() -> None:
     shards_dir = out_dir / "shards"
     shards_dir.mkdir(parents=True, exist_ok=True)
 
-    buffer: list[tuple[str, bytes, str, str, dict[str, Any] | None]] = []
-    manifest_rows: list[dict[str, Any]] = []
-    shard_idx = 0
-    total = 0
-
-    def _flush() -> None:
-        nonlocal shard_idx
-        if not buffer:
-            return
-        shard_path = shards_dir / f"openground_v3_{shard_idx:05d}.tar"
-        summary = write_tar_shard(shard_path, buffer)
-        summary["shard_idx"] = shard_idx
-        manifest_rows.append(summary)
-        print(
-            f"[PackV3] shard {shard_idx:05d}: {summary['num_samples']} imgs, "
-            f"{summary['num_boxes']} boxes, {summary['bytes'] / (1024 * 1024):.1f} MiB",
-            flush=True,
-        )
-        shard_idx += 1
-        buffer.clear()
-
+    # Read image path list into memory once (~270 MB for 2.92M paths).
+    all_paths: list[str] = []
     with args.train_txt.open("r", encoding="utf-8") as f:
         for line in f:
-            im_str = line.strip()
-            if not im_str:
+            s = line.strip()
+            if not s:
                 continue
-            im_p = Path(im_str)
-            if not im_p.exists():
-                continue
-            lb_p = _img_to_label_path(im_str)
-            lbl_txt = lb_p.read_text(encoding="utf-8", errors="ignore") if lb_p.exists() else ""
-            key = f"{shard_idx:05d}_{len(buffer):06d}_{im_p.stem}"
-            buffer.append((key, im_p.read_bytes(), im_p.suffix or ".jpg", lbl_txt, {"src": im_str}))
-            total += 1
-            if len(buffer) >= args.samples_per_shard:
-                _flush()
-            if args.max_samples > 0 and total >= args.max_samples:
+            all_paths.append(s)
+            if args.max_samples > 0 and len(all_paths) >= args.max_samples:
                 break
 
-    _flush()
+    sps = max(1, int(args.samples_per_shard))
+    tasks = [
+        (i // sps, all_paths[i : i + sps], str(shards_dir))
+        for i in range(0, len(all_paths), sps)
+    ]
+    print(
+        f"[PackV3] Queued {len(tasks)} shards for {len(all_paths):,} images "
+        f"(samples_per_shard={sps}, workers={args.workers})",
+        flush=True,
+    )
+
+    manifest_rows: list[dict[str, Any]] = []
+    total_imgs = 0
+    total_boxes = 0
+    total_missing = 0
+
+    def _record(summary: dict[str, Any], done_count: int) -> None:
+        nonlocal total_imgs, total_boxes, total_missing
+        total_imgs += int(summary["num_samples"])
+        total_boxes += int(summary["num_boxes"])
+        total_missing += int(summary.get("missing", 0))
+        if summary["num_samples"] > 0:
+            manifest_rows.append(summary)
+        if done_count <= 5 or done_count % 25 == 0 or done_count == len(tasks):
+            print(
+                f"[PackV3] [{done_count}/{len(tasks)}] shard {summary['shard_idx']:05d}: "
+                f"{summary['num_samples']} imgs, {summary['num_boxes']} boxes, "
+                f"{summary['bytes'] / (1024 * 1024):.1f} MiB (cum_imgs={total_imgs:,}, miss={total_missing})",
+                flush=True,
+            )
+
+    workers = max(1, int(args.workers))
+    if workers == 1:
+        for done, t in enumerate(tasks, start=1):
+            _record(_pack_one_shard(t), done)
+    else:
+        with ProcessPoolExecutor(max_workers=workers) as ex:
+            futs = [ex.submit(_pack_one_shard, t) for t in tasks]
+            for done, fut in enumerate(as_completed(futs), start=1):
+                _record(fut.result(), done)
+
+    manifest_rows.sort(key=lambda r: int(r["shard_idx"]))
     ext = "parquet" if args.manifest_format == "parquet" else "jsonl"
     saved = save_shard_manifest(out_dir / f"manifest.{ext}", manifest_rows)
-    print(f"[PackV3 DONE] total_imgs={total:,} shards={len(manifest_rows)} manifest={saved}")
+    print(
+        f"[PackV3 DONE] total_imgs={total_imgs:,} total_boxes={total_boxes:,} "
+        f"missing={total_missing} shards={len(manifest_rows)} manifest={saved}",
+        flush=True,
+    )
 
 
 if __name__ == "__main__":
