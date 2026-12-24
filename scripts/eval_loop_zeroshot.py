@@ -333,6 +333,17 @@ def main() -> None:
     parser.add_argument("--molora-experts", type=int, default=4)
     parser.add_argument("--molora-top-k", type=int, default=2)
     parser.add_argument("--molora-router", type=str, default="linear", choices=["linear", "spatial", "hybrid"])
+    parser.add_argument(
+        "--scale-damp",
+        type=str,
+        default="",
+        help="Optional Ultra-v9 per-scale residual damping for step>=1, e.g. '0.25,0.65,1.0'.",
+    )
+    parser.add_argument(
+        "--p5-broadcast",
+        action="store_true",
+        help="Enable Ultra-v9 zero-init P5 global context broadcast (auto-enabled if present in checkpoint).",
+    )
     parser.add_argument("--save-json", type=Path, default=None)
     args = parser.parse_args()
     if args.fixed_ap and args.max_det == 300:
@@ -352,6 +363,26 @@ def main() -> None:
     src_nc = int(sd[proto_keys[0]].shape[0]) if proto_keys else 365
 
     model = LoopDetectionModel(args.cfg, nc=src_nc, verbose=False).to(device)
+    has_p5_bcast = args.p5_broadcast or any(".p5_ctx_to_p4." in k or ".p5_ctx_to_p3." in k for k in sd)
+    if has_p5_bcast or args.scale_damp:
+        lb = model.get_loop_block()
+        if lb is not None:
+            if has_p5_bcast and getattr(lb, "p5_ctx_to_p4", None) is None:
+                c_lb = int(lb.channels)
+                lb.use_p5_broadcast = True
+                lb.p5_ctx_to_p4 = torch.nn.Conv2d(c_lb, c_lb, 1, bias=True).to(device)
+                lb.p5_ctx_to_p3 = torch.nn.Conv2d(c_lb, c_lb, 1, bias=True).to(device)
+                torch.nn.init.zeros_(lb.p5_ctx_to_p4.weight)
+                torch.nn.init.zeros_(lb.p5_ctx_to_p4.bias)
+                torch.nn.init.zeros_(lb.p5_ctx_to_p3.weight)
+                torch.nn.init.zeros_(lb.p5_ctx_to_p3.bias)
+                print(f"[Ultra-v9 Eval] Enabled p5_broadcast (channels={c_lb})", flush=True)
+            if args.scale_damp:
+                damp_vals = tuple(float(x.strip()) for x in args.scale_damp.split(",") if x.strip())
+                if len(damp_vals) != 3:
+                    raise ValueError(f"--scale-damp must have 3 comma-separated floats, got {args.scale_damp!r}")
+                lb.scale_damp = damp_vals
+                print(f"[Ultra-v9 Eval] Set scale_damp={damp_vals}", flush=True)
     if args.backbone_molora or any(".experts." in k or ".router." in k for k in sd if ".backbone." in k):
         from ultralytics.nn.peft.molora import MoLoRAConfig, get_peft_molora_model
 
