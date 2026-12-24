@@ -413,6 +413,28 @@ def main() -> None:
         action="store_true",
         help="Enable OpenGround-v3 6-column soft pseudo-label weighting inside OpenLoopLoss.",
     )
+    parser.add_argument(
+        "--use-step-gates",
+        action="store_true",
+        help="Ultra-v10: enable fused scale/objectness-modulated DW context inside _DenseSoftGate.",
+    )
+    parser.add_argument(
+        "--reuse-sem-topk-idx",
+        action="store_true",
+        help="Ultra-v10: enable explicit energy-gated SemFB Top-K index reuse across steps.",
+    )
+    parser.add_argument(
+        "--high-step-alpha-init",
+        type=float,
+        default=None,
+        help="Ultra-v10: optional zero-init learnable residual scale for step>=2 (e.g. 0.0 -> K=4==K=3==K=2 at init).",
+    )
+    parser.add_argument(
+        "--res-clamp",
+        type=float,
+        default=0.0,
+        help="Ultra-v10: optional FP32 residual accumulation clamp (e.g. 50.0) for FP16 NaN immunity.",
+    )
     parser.add_argument("--obj-neg-mode", type=str, default="loop_geo", choices=["loop_geo", "ema_soft", "bce"])
     parser.add_argument("--num-steps", type=int, default=2, help="Loop steps K (1 for B1, 2 for Ours-F).")
     parser.add_argument("--epochs", type=int, default=100)
@@ -805,8 +827,17 @@ def main() -> None:
         if is_main:
             print(f"[Mode B] Loaded frozen text prototypes {tuple(text_emb.shape)} from {args.text_prototypes}")
     model.set_loop_steps(args.num_steps)
-    if args.disable_f0 or args.shared_bn or args.scale_damp or args.p5_broadcast:
-        from ultralytics.nn.modules.loop import SharedLoopBlock, StepPrivateBN
+    if (
+        args.disable_f0
+        or args.shared_bn
+        or args.scale_damp
+        or args.p5_broadcast
+        or args.use_step_gates
+        or args.reuse_sem_topk_idx
+        or args.high_step_alpha_init is not None
+        or args.res_clamp > 0.0
+    ):
+        from ultralytics.nn.modules.loop import SharedLoopBlock, StepPrivateBN, _DenseSoftGate
 
         damp_vals: tuple[float, float, float] | None = None
         if args.scale_damp:
@@ -830,12 +861,38 @@ def main() -> None:
                     _nn.init.zeros_(mod.p5_ctx_to_p4.bias)
                     _nn.init.zeros_(mod.p5_ctx_to_p3.weight)
                     _nn.init.zeros_(mod.p5_ctx_to_p3.bias)
+                if args.use_step_gates and not mod.use_step_gates:
+                    import torch.nn as _nn
+
+                    mod.use_step_gates = True
+                    mod.gates = _nn.ModuleList(
+                        _DenseSoftGate(
+                            mod.channels,
+                            max_steps=mod.max_steps,
+                            use_dw_ctx=True,
+                            step_bias_init=mod.scale_step_bias[i],
+                        ).to(device)
+                        for i in range(3)
+                    )
+                if args.reuse_sem_topk_idx:
+                    mod.reuse_sem_topk_idx = True
+                if args.high_step_alpha_init is not None and mod.high_step_alpha is None:
+                    import torch.nn as _nn
+
+                    n_hi = max(1, mod.max_steps - 2)
+                    mod.high_step_alpha = _nn.Parameter(
+                        torch.full((n_hi, 3), float(args.high_step_alpha_init), dtype=torch.float32, device=device)
+                    )
+                if args.res_clamp > 0.0:
+                    mod.res_clamp = float(args.res_clamp)
             if args.shared_bn and isinstance(mod, StepPrivateBN):
                 mod.force_shared_bn = True
         if is_main:
             print(
-                f"[Ablation/v9] disable_f0={args.disable_f0}, shared_bn={args.shared_bn}, "
-                f"scale_damp={damp_vals}, p5_broadcast={args.p5_broadcast}"
+                f"[Ablation/v9/v10] disable_f0={args.disable_f0}, shared_bn={args.shared_bn}, "
+                f"scale_damp={damp_vals}, p5_broadcast={args.p5_broadcast}, "
+                f"use_step_gates={args.use_step_gates}, reuse_sem_topk={args.reuse_sem_topk_idx}, "
+                f"high_step_alpha_init={args.high_step_alpha_init}, res_clamp={args.res_clamp}"
             )
     if args.freeze_obj:
         head = model.model[-1]

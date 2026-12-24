@@ -312,6 +312,8 @@ class SharedLoopBlock(nn.Module):
         use_step_gates: bool = False,
         scale_step_bias: tuple[float, float, float] = (-0.6, -0.2, 0.0),
         reuse_sem_topk_idx: bool = False,
+        high_step_alpha_init: float | None = None,
+        res_clamp: float = 0.0,
         ch: list[int] | tuple[int, ...] | None = None,
     ) -> None:
         """Initialize SharedLoopBlock with asymmetric scale operators and Step-Private BN."""
@@ -356,6 +358,16 @@ class SharedLoopBlock(nn.Module):
         self.use_step_gates: bool = bool(use_step_gates)
         self.scale_step_bias: tuple[float, float, float] = tuple(float(v) for v in scale_step_bias)
         self.reuse_sem_topk_idx: bool = bool(reuse_sem_topk_idx)
+        # Ultra-v10 optional zero-init residual scale for step >= 2 (guarantees K=4 == K=3 == K=2 at init)
+        # and optional FP32 residual accumulation clamp for FP16/TensorRT NaN immunity.
+        self.res_clamp: float = float(res_clamp)
+        if high_step_alpha_init is not None:
+            n_hi = max(1, self.max_steps - 2)
+            self.high_step_alpha: nn.Parameter | None = nn.Parameter(
+                torch.full((n_hi, 3), float(high_step_alpha_init), dtype=torch.float32)
+            )
+        else:
+            self.high_step_alpha = None
 
         # Optional 1x1 alignment if Prelude outputs differ from unified channel width C.
         if ch is not None and any(int(ci) != self.channels for ci in ch):
@@ -670,7 +682,15 @@ class SharedLoopBlock(nn.Module):
             )
             gate = self.gates[idx](h_s, delta, step=step, obj_map=obj_map)
             step_scale = float(damp[idx]) if damp is not None else 1.0
-            h_next.append(h_s + (alpha * step_scale) * gate * delta)
+            upd = (alpha * step_scale) * gate * delta
+            if self.high_step_alpha is not None and int(step) >= 2:
+                hi_idx = min(int(step) - 2, int(self.high_step_alpha.shape[0]) - 1)
+                upd = upd * self.high_step_alpha[hi_idx, idx].to(dtype=upd.dtype)
+            if self.res_clamp > 0.0:
+                c_val = float(self.res_clamp)
+                h_next.append((h_s.float() + upd.float().clamp(-c_val, c_val)).to(dtype=h_s.dtype))
+            else:
+                h_next.append(h_s + upd)
         return h_next
 
     def forward(
