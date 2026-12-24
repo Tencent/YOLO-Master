@@ -132,6 +132,16 @@ class OpenLoopLoss(nn.Module):
         self.sem_neg_ignore_thr: float = 0.0  # Ignore negative cls BCE when cos(proto_pos, proto_neg) > thr (e.g. 0.82)
         self.ontology_dag_mask: Any = None  # Optional HierarchicalOntologyMask for DAG ancestor/descendant masking
         self.use_soft_label_weights: bool = False  # Optional OpenGround-v3 6-column soft pseudo-label weighting
+        # Optional NMS-Free One-to-One dual assignment (t=K topk=1 suppression, default off).
+        self.use_nms_free: bool = False
+        self.lambda_o2o: float = 0.0
+        self.o2o_assigner = TaskAlignedAssigner(
+            topk=1,
+            num_classes=self.nc,
+            alpha=0.5,
+            beta=6.0,
+            stride=self.stride.tolist(),
+        )
         self.unk_max_cos_thr: float = 0.0  # Semantic safety gate for L_open unknown mining (e.g. 0.25 in Mode B+A)
         self.hard_neg_focal_gamma: float = 0.0  # Optional asymmetric focal exponent on negative cls targets (e.g. 0.5)
 
@@ -453,12 +463,14 @@ class OpenLoopLoss(nn.Module):
         if active_ids is not None:
             active_ids = active_ids.to(device=device, dtype=torch.long)
             self.assigner.num_classes = int(active_ids.numel())
+            self.o2o_assigner.num_classes = int(active_ids.numel())
             if gt_labels.numel() > 0:
                 local_cls = torch.searchsorted(active_ids, gt_labels.long().clamp_min(0))
                 local_cls = local_cls.clamp(0, max(int(active_ids.numel()) - 1, 0)).to(gt_labels.dtype)
                 gt_labels = torch.where(mask_gt.bool(), local_cls, torch.zeros_like(gt_labels))
         else:
             self.assigner.num_classes = self.nc
+            self.o2o_assigner.num_classes = self.nc
 
         # Increasing Deep Supervision / Cascade weights: w1=0.20, w2=0.80 for K=2 (prevents step-1 shortcut collapse)
         if self.cascade_power > 0.0 and k_steps >= 2:
@@ -733,6 +745,39 @@ class OpenLoopLoss(nn.Module):
 
             total_box = total_box + wt * (box_gain * l_iou.float() + dfl_gain * l_dfl.float() + dfl_reg_t)
             total_cls = total_cls + wt * (cls_gain * cls_loss_t)
+
+            # Optional NMS-Free One-to-One (topk=1) auxiliary supervision on final loop step.
+            if self.use_nms_free and self.lambda_o2o > 0.0 and t == k_steps - 1:
+                o2o_sim = s_pred.get("o2o_sim", sim_t)
+                o2o_pd = s_pred.get("o2o_box_dist", pd_t)
+                o2o_pb_grid = pb_grid_t if o2o_pd is pd_t else self._decode_boxes(anchor_points, o2o_pd)
+                o2o_pb_px = pb_px_t if o2o_pd is pd_t else (o2o_pb_grid * stride_tensor)
+                _, o2o_tb, o2o_ts, o2o_fg, _ = self.o2o_assigner(
+                    o2o_sim.detach().sigmoid(),
+                    o2o_pb_px.detach().type(gt_bboxes.dtype),
+                    anchor_points * stride_tensor,
+                    gt_labels,
+                    gt_bboxes,
+                    mask_gt,
+                )
+                o2o_denom = max(o2o_ts.sum(), 1.0)
+                o2o_cls = self.bce(o2o_sim.float(), o2o_ts.float()).sum() / o2o_denom
+                if o2o_fg.sum():
+                    o2o_iou, o2o_dfl = self.bbox_loss(
+                        o2o_pd,
+                        o2o_pb_grid,
+                        anchor_points,
+                        o2o_tb / stride_tensor,
+                        o2o_ts,
+                        o2o_denom,
+                        o2o_fg,
+                        imgsz,
+                        stride_tensor,
+                    )
+                    total_box = total_box + float(self.lambda_o2o) * (
+                        box_gain * o2o_iou.float() + dfl_gain * o2o_dfl.float()
+                    )
+                total_cls = total_cls + float(self.lambda_o2o) * (cls_gain * o2o_cls)
             total_obj = total_obj + wt * loss_obj_t
 
             # Per-anchor losses evaluated on the unified final-step positive mask for L_mono.

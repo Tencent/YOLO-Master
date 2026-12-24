@@ -435,6 +435,17 @@ def main() -> None:
         default=0.0,
         help="Ultra-v10: optional FP32 residual accumulation clamp (e.g. 50.0) for FP16 NaN immunity.",
     )
+    parser.add_argument(
+        "--nms-free",
+        action="store_true",
+        help="Enable NMS-Free One-to-One (topk=1) auxiliary supervision on final loop step.",
+    )
+    parser.add_argument(
+        "--lambda-o2o",
+        type=float,
+        default=0.0,
+        help="Weight for One-to-One (topk=1) NMS-Free loss term (e.g. 0.5).",
+    )
     parser.add_argument("--obj-neg-mode", type=str, default="loop_geo", choices=["loop_geo", "ema_soft", "bce"])
     parser.add_argument("--num-steps", type=int, default=2, help="Loop steps K (1 for B1, 2 for Ours-F).")
     parser.add_argument("--epochs", type=int, default=100)
@@ -929,6 +940,11 @@ def main() -> None:
         model.criterion.use_soft_label_weights = True
         if is_main:
             print("[OpenGround-v3] Enabled 6-column soft pseudo-label weighting in OpenLoopLoss.")
+    if args.nms_free and args.lambda_o2o > 0.0:
+        model.criterion.use_nms_free = True
+        model.criterion.lambda_o2o = float(args.lambda_o2o)
+        if is_main:
+            print(f"[NMS-Free] Enabled One-to-One (topk=1) supervision (lambda_o2o={args.lambda_o2o}).")
     model.criterion.theta_obj = float(args.unk_theta_obj)
     model.criterion.unk_max_cos_thr = float(args.unk_max_cos_thr)
     model.criterion.hard_neg_focal_gamma = float(args.hard_neg_focal_gamma)

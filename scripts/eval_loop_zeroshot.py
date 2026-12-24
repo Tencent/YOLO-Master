@@ -344,6 +344,11 @@ def main() -> None:
         action="store_true",
         help="Enable Ultra-v9 zero-init P5 global context broadcast (auto-enabled if present in checkpoint).",
     )
+    parser.add_argument(
+        "--nms-free",
+        action="store_true",
+        help="End-to-end NMS-Free decoding: skip batched_nms and emit direct top-K detections.",
+    )
     parser.add_argument("--save-json", type=Path, default=None)
     args = parser.parse_args()
     if args.fixed_ap and args.max_det == 300:
@@ -478,10 +483,13 @@ def main() -> None:
                 sc_i = scores[i]  # [N, Nc]
                 bx_i = dbox_xyxy[i]  # [N, 4]
 
-                # Top-K multi-label selection before class-aware batched NMS (aligned with YOLOE/Ultralytics max_nms=30000)
+                # Top-K multi-label selection (NMS-Free skips batched_nms completely for end-to-end latency)
                 flat = sc_i.reshape(-1)
                 eff_max_det = max(int(args.max_det), 1000) if args.fixed_ap else int(args.max_det)
-                k_pre = min(max(int(args.max_nms), eff_max_det * 5), flat.numel())
+                if args.nms_free:
+                    k_pre = min(eff_max_det, flat.numel())
+                else:
+                    k_pre = min(max(int(args.max_nms), eff_max_det * 5), flat.numel())
                 top_vals, top_idx = torch.topk(flat, k=k_pre)
                 keep_mask = top_vals >= args.conf_thresh
                 if not keep_mask.any():
@@ -493,8 +501,11 @@ def main() -> None:
                 cls_idx = top_idx % nc_target
                 cand_boxes = bx_i[anc_idx]
 
-                keep = torchvision.ops.batched_nms(cand_boxes, top_vals, cls_idx, args.iou_thresh)
-                keep = keep[:eff_max_det]
+                if args.nms_free:
+                    keep = torch.arange(cand_boxes.shape[0], device=cand_boxes.device)
+                else:
+                    keep = torchvision.ops.batched_nms(cand_boxes, top_vals, cls_idx, args.iou_thresh)
+                    keep = keep[:eff_max_det]
 
                 final_boxes = cand_boxes[keep].cpu().numpy()
                 final_scores = top_vals[keep].cpu().numpy()
@@ -534,6 +545,7 @@ def main() -> None:
         "dataset": args.dataset,
         "num_steps": args.num_steps,
         "score_mode": args.score_mode,
+        "nms_free": bool(args.nms_free),
         "num_images": len(images),
         "num_detections": len(detections),
         "elapsed_s": round(elapsed, 2),
