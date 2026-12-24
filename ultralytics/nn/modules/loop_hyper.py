@@ -111,14 +111,20 @@ class RADIOPreludeBackbone(nn.Module):
 
     @staticmethod
     def _infer_embed_dim(encoder: nn.Module) -> int:
-        cfg = getattr(encoder, "config", None)
-        for attr in ("embed_dim", "hidden_size", "num_features"):
-            v = getattr(encoder, attr, None)
-            if isinstance(v, int) and v > 0:
-                return v
-            v = getattr(cfg, attr, None) if cfg is not None else None
-            if isinstance(v, int) and v > 0:
-                return v
+        candidates = (
+            encoder,
+            getattr(encoder, "radio_model", None),
+            getattr(getattr(encoder, "radio_model", None), "model", None),
+            getattr(encoder, "model", None),
+            getattr(encoder, "config", None),
+        )
+        for obj in candidates:
+            if obj is None:
+                continue
+            for attr in ("embed_dim", "hidden_size", "num_features"):
+                v = getattr(obj, attr, None)
+                if isinstance(v, int) and v > 0:
+                    return v
         raise RuntimeError(f"Could not infer embedding dim from encoder {type(encoder).__name__}.")
 
     @staticmethod
