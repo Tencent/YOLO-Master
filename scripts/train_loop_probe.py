@@ -408,6 +408,11 @@ def main() -> None:
         default="",
         help="Optional HierarchicalOntologyMask DAG JSON path (e.g. super_ontology_50k_dag.json).",
     )
+    parser.add_argument(
+        "--use-soft-label-weights",
+        action="store_true",
+        help="Enable OpenGround-v3 6-column soft pseudo-label weighting inside OpenLoopLoss.",
+    )
     parser.add_argument("--obj-neg-mode", type=str, default="loop_geo", choices=["loop_geo", "ema_soft", "bce"])
     parser.add_argument("--num-steps", type=int, default=2, help="Loop steps K (1 for B1, 2 for Ours-F).")
     parser.add_argument("--epochs", type=int, default=100)
@@ -858,6 +863,10 @@ def main() -> None:
         model.criterion.set_ontology_dag(args.ontology_dag, cos_ignore_thr=float(args.sem_neg_ignore_thr))
         if is_main:
             print(f"[OpenGround-v3] Attached HierarchicalOntologyMask DAG: {args.ontology_dag}")
+    if args.use_soft_label_weights:
+        model.criterion.use_soft_label_weights = True
+        if is_main:
+            print("[OpenGround-v3] Enabled 6-column soft pseudo-label weighting in OpenLoopLoss.")
     model.criterion.theta_obj = float(args.unk_theta_obj)
     model.criterion.unk_max_cos_thr = float(args.unk_max_cos_thr)
     model.criterion.hard_neg_focal_gamma = float(args.hard_neg_focal_gamma)

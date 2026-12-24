@@ -435,6 +435,19 @@ class OpenLoopLoss(nn.Module):
         gt_labels, gt_bboxes = targets.split((1, 4), 2)  # [B, M, 1], [B, M, 4]
         mask_gt = gt_bboxes.sum(2, keepdim=True).gt_(0.0)
 
+        # Optional OpenGround-v3 per-GT soft confidence weights [B, M] aligned with gt_labels / gt_bboxes.
+        gt_soft_w: torch.Tensor | None = None
+        if self.use_soft_label_weights and "soft_weights" in batch and batch["soft_weights"] is not None:
+            raw_sw = batch["soft_weights"].to(device=device, dtype=torch.float32).view(-1)
+            raw_bi = batch["batch_idx"].to(device=device, dtype=torch.long).view(-1)
+            max_m = int(gt_labels.shape[1])
+            if max_m > 0 and raw_sw.numel() == raw_bi.numel():
+                gt_soft_w = torch.ones((bs, max_m), device=device, dtype=torch.float32)
+                for b_i in range(bs):
+                    sw_i = raw_sw[raw_bi == b_i][:max_m]
+                    if sw_i.numel() > 0:
+                        gt_soft_w[b_i, : sw_i.numel()] = sw_i.clamp(0.0, 1.0)
+
         # Dynamic Batch Vocabulary remapping (when OpenCodaHead.set_active_classes() is active)
         active_ids = batch.get("active_class_ids", None)
         if active_ids is not None:
@@ -471,7 +484,7 @@ class OpenLoopLoss(nn.Module):
 
         # Compute final-step TAL assignment first to serve as the unified mask for L_mono & L_open.
         last_sim = steps_pred[-1]["sim"]  # [B, N, Nc]
-        _, target_bboxes_last, target_scores_last, fg_mask_last, _ = self.assigner(
+        _, target_bboxes_last, target_scores_last, fg_mask_last, target_gt_idx_last = self.assigner(
             last_sim.detach().sigmoid(),
             decoded_px[-1].detach().type(gt_bboxes.dtype),
             anchor_points * stride_tensor,
@@ -628,9 +641,10 @@ class OpenLoopLoss(nn.Module):
                 target_bboxes_t = target_bboxes_last
                 target_scores_t = target_scores_last
                 fg_mask_t = fg_mask_last
+                target_gt_idx_t = target_gt_idx_last
                 max_gt_iou_t = last_max_gt_iou
             else:
-                _, target_bboxes_t, target_scores_t, fg_mask_t, _ = self.assigner(
+                _, target_bboxes_t, target_scores_t, fg_mask_t, target_gt_idx_t = self.assigner(
                     sim_t.detach().sigmoid(),
                     pb_px_t.detach().type(gt_bboxes.dtype),
                     anchor_points * stride_tensor,
@@ -639,6 +653,13 @@ class OpenLoopLoss(nn.Module):
                     mask_gt,
                 )
                 max_gt_iou_t = self._compute_max_gt_iou(pb_px_t, gt_bboxes, mask_gt)
+
+            # Optional OpenGround-v3 per-anchor soft pseudo-label weighting (1.0 on bg & human GT, <1.0 on pseudo).
+            soft_weight_t: torch.Tensor | None = None
+            if gt_soft_w is not None and fg_mask_t.any():
+                idx_clamped = target_gt_idx_t.long().clamp(0, max(int(gt_soft_w.shape[1]) - 1, 0))
+                gathered_sw = torch.gather(gt_soft_w, dim=1, index=idx_clamped)  # [B, N]
+                soft_weight_t = torch.where(fg_mask_t, gathered_sw, torch.ones_like(gathered_sw)).unsqueeze(-1)
 
             # Optional STAL small-target progressive boost (upweights < 32x32 px GT anchors in cls & box loss
             # via per-anchor loss weights while keeping BCE probability targets strictly within [0, 1]).
@@ -670,6 +691,8 @@ class OpenLoopLoss(nn.Module):
                 bce_raw = bce_raw * sem_keep_t
             if stal_weight_t is not None:
                 bce_raw = bce_raw * stal_weight_t
+            if soft_weight_t is not None:
+                bce_raw = bce_raw * soft_weight_t
             if cls_neg_weight is not None:
                 keep_full = (fg_mask_t | pseudo_pos_mask).unsqueeze(-1)
                 w_cls = torch.where(keep_full, torch.ones_like(cls_neg_weight), cls_neg_weight)
@@ -679,6 +702,8 @@ class OpenLoopLoss(nn.Module):
 
             if fg_mask_t.sum():
                 box_scores_t = target_scores_t * stal_weight_t if stal_weight_t is not None else target_scores_t
+                if soft_weight_t is not None:
+                    box_scores_t = box_scores_t * soft_weight_t
                 l_iou, l_dfl = self.bbox_loss(
                     pd_t,
                     pb_grid_t,
