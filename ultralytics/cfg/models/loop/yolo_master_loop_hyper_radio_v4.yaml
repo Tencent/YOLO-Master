@@ -1,0 +1,15 @@
+# YOLO-Master-Loop-Hyper-RADIOv4 (H-tier Flagship: C-RADIOv4-SO400M Prelude + C=512 Loop + 768-d V3-SemFB)
+# Scales beyond Ultra (119.6M) by pairing a multi-teacher vision foundation backbone (SigLIP2+DINOv3+SAM3)
+# with a ViTDet-style [P3/8, P4/16, P5/32] spatial pyramid adapter and widened SharedLoopBlock (C=512).
+# Text space starts aligned to native MobileCLIP2-S4 (768-d); Mode C attaches local Qwen3-0.6B/1.7B dual-text.
+
+nc: 365
+scales:
+  h: [1.0, 1.0, 1024]
+
+backbone:
+  - [-1, 1, RADIOPreludeBackbone, ["/comp_robot/home/xu.lin/ckpts/C-RADIOv4-SO400M", 512, True, 4]] # 0: frozen+last-4 blocks -> C=512
+
+head:
+  - [-1, 1, SharedLoopBlock, [512, 2, 2, 8, True, 768]] # 1: C=512, K=2, 8 heads, V3-SemFB (768-d)
+  - [-1, 1, OpenCodaHead, [nc, 512, 16, "text", 768, True, True]] # 2: 768-d + RepRTA + Box Shortcut

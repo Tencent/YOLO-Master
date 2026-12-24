@@ -144,6 +144,7 @@ from .latent_mixture import (
 )
 from .head_open import OpenCodaHead, compute_free_energy, compute_loop_uncertainty, compute_normalized_entropy
 from .loop import MobileCLIP2Backbone, SharedConvStepPrivateBN, SharedLoopBlock, StepFiLM, StepPrivateBN, UnsharedLoopBlock
+from .loop_hyper import RADIOPreludeBackbone, ViTPyramidAdapter
 from .vl_loop import (
     BiDirectionalVLCrossAttn,
     CLIPTokenTextEncoder,
@@ -279,6 +280,8 @@ __all__ = (
     "BiDirectionalVLCrossAttn",
     "CLIPTokenTextEncoder",
     "MobileCLIP2Backbone",
+    "RADIOPreludeBackbone",
+    "ViTPyramidAdapter",
     "OpenCodaHead",
     "RECReadoutHead",
     "SharedConvStepPrivateBN",
