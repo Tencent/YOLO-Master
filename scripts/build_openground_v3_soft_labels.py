@@ -16,7 +16,7 @@ from __future__ import annotations
 import argparse
 import json
 import time
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from pathlib import Path
 from typing import Any
 
@@ -39,9 +39,9 @@ def _scale_weight(score: float, s_lo: float, s_hi: float, w_lo: float, w_hi: flo
 
 
 def _process_chunk(
-    args_tuple: tuple[list[str], str, str, float, float, float, float, float, float, float, bool]
+    args_tuple: tuple[list[str], str, str, float, float, float, float, float, float, float, float, bool]
 ) -> dict[str, Any]:
-    lines, v2_dir_s, out_dir_s, match_iou, s_lo, s_hi, ver_lo, ver_hi, rec_lo, rec_hi, dry_run = args_tuple
+    lines, v2_dir_s, out_dir_s, match_iou, gt_dedup_iou, s_lo, s_hi, ver_lo, ver_hi, rec_lo, rec_hi, dry_run = args_tuple
     v2_dir = Path(v2_dir_s)
     out_dir = Path(out_dir_s)
 
@@ -50,6 +50,7 @@ def _process_chunk(
     n_gt = 0
     n_ver = 0
     n_rec = 0
+    n_dup_gt = 0
     w_ver_sum = 0.0
     w_rec_sum = 0.0
 
@@ -63,22 +64,8 @@ def _process_chunk(
         gt_rows = rec.get("gt") or []
         pseudo_rows = rec.get("pseudo") or []
 
-        # Parse v2 verified label file if present (may contain GT + WBF-refined verified pseudo-boxes).
-        v2_boxes_by_cls: dict[int, list[tuple[float, float, float, float]]] = {}
-        v2_p = v2_dir / f"{stem}.txt"
-        if v2_p.exists():
-            txt = v2_p.read_text(encoding="utf-8", errors="ignore")
-            for ln in txt.splitlines():
-                parts = ln.split()
-                if len(parts) < 5:
-                    continue
-                c = int(float(parts[0]))
-                cx, cy, w, h = float(parts[1]), float(parts[2]), float(parts[3]), float(parts[4])
-                if w > 0.0 and h > 0.0:
-                    v2_boxes_by_cls.setdefault(c, []).append((cx, cy, w, h))
-
-        out_lines: list[str] = []
         # 1. Human GT boxes (weight = 1.0)
+        out_lines: list[str] = []
         gt_by_cls: dict[int, list[tuple[float, float, float, float]]] = {}
         for box in gt_rows:
             if len(box) < 5:
@@ -90,7 +77,46 @@ def _process_chunk(
             out_lines.append(f"{c} {cx:.6f} {cy:.6f} {w:.6f} {h:.6f} 1.0000")
             n_gt += 1
 
-        # 2. Pseudo-boxes: verified (matched in v2 -> WBF coords + 0.70..0.85) vs dropped (recovered -> 0.20..0.45)
+        # 2. Parse v2 label file and strip out human GT boxes (1-to-1 greedy) so ONLY
+        #    true teacher-verified pseudo-boxes remain for matching.
+        v2_pseudo_by_cls: dict[int, list[tuple[float, float, float, float]]] = {}
+        v2_p = v2_dir / f"{stem}.txt"
+        if v2_p.exists():
+            raw_v2: dict[int, list[tuple[float, float, float, float]]] = {}
+            txt = v2_p.read_text(encoding="utf-8", errors="ignore")
+            for ln in txt.splitlines():
+                parts = ln.split()
+                if len(parts) < 5:
+                    continue
+                c = int(float(parts[0]))
+                cx, cy, w, h = float(parts[1]), float(parts[2]), float(parts[3]), float(parts[4])
+                if w > 0.0 and h > 0.0:
+                    raw_v2.setdefault(c, []).append((cx, cy, w, h))
+            for c, vb_list in raw_v2.items():
+                gt_list = gt_by_cls.get(c, [])
+                used_gt: set[int] = set()
+                kept_pseudo: list[tuple[float, float, float, float]] = []
+                for vb in vb_list:
+                    best_g_idx = -1
+                    best_g_iou = 0.0
+                    for g_idx, gb in enumerate(gt_list):
+                        if g_idx in used_gt:
+                            continue
+                        iou = _iou_xywh(vb, gb)
+                        if iou > best_g_iou:
+                            best_g_iou = iou
+                            best_g_idx = g_idx
+                    if best_g_idx >= 0 and best_g_iou >= gt_dedup_iou:
+                        used_gt.add(best_g_idx)
+                    else:
+                        kept_pseudo.append(vb)
+                if kept_pseudo:
+                    v2_pseudo_by_cls[c] = kept_pseudo
+
+        # 3. Pseudo-boxes:
+        #    - skip duplicates overlapping human GT (same cls, IoU >= gt_dedup_iou)
+        #    - verified (matched in v2_pseudo_by_cls -> WBF coords + 0.70..0.85)
+        #    - dropped (no v2 pseudo match -> recovered with 0.20..0.45)
         for box in pseudo_rows:
             if len(box) < 6:
                 continue
@@ -100,9 +126,13 @@ def _process_chunk(
                 continue
             p_tup = (cx, cy, w, h)
 
+            if any(_iou_xywh(p_tup, gb) >= gt_dedup_iou for gb in gt_by_cls.get(c, ())):
+                n_dup_gt += 1
+                continue
+
             best_iou = 0.0
             best_v2: tuple[float, float, float, float] | None = None
-            for vb in v2_boxes_by_cls.get(c, ()):
+            for vb in v2_pseudo_by_cls.get(c, ()):
                 iou = _iou_xywh(p_tup, vb)
                 if iou > best_iou:
                     best_iou = iou
@@ -135,6 +165,7 @@ def _process_chunk(
         "n_gt": n_gt,
         "n_ver": n_ver,
         "n_rec": n_rec,
+        "n_dup_gt": n_dup_gt,
         "w_ver_sum": w_ver_sum,
         "w_rec_sum": w_rec_sum,
     }
@@ -147,6 +178,7 @@ def main() -> None:
     parser.add_argument("--v2-labels-dir", type=Path, required=True, help="openground_2m3_v2/labels dir")
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--match-iou", type=float, default=0.45)
+    parser.add_argument("--gt-dedup-iou", type=float, default=0.70, help="IoU threshold to strip/dedup human GT boxes.")
     parser.add_argument("--score-lo", type=float, default=0.50)
     parser.add_argument("--score-hi", type=float, default=1.00)
     parser.add_argument("--ver-w-lo", type=float, default=0.70)
@@ -163,7 +195,16 @@ def main() -> None:
         args.out_dir.mkdir(parents=True, exist_ok=True)
 
     t0 = time.time()
-    totals = {"n_imgs": 0, "n_written": 0, "n_gt": 0, "n_ver": 0, "n_rec": 0, "w_ver_sum": 0.0, "w_rec_sum": 0.0}
+    totals = {
+        "n_imgs": 0,
+        "n_written": 0,
+        "n_gt": 0,
+        "n_ver": 0,
+        "n_rec": 0,
+        "n_dup_gt": 0,
+        "w_ver_sum": 0.0,
+        "w_rec_sum": 0.0,
+    }
 
     def _merge(r: dict[str, Any], done: int) -> None:
         for k in totals:
@@ -172,7 +213,8 @@ def main() -> None:
             dt = time.time() - t0
             print(
                 f"[SoftV3-2Tier] chunk={done} imgs={totals['n_imgs']:,} gt={totals['n_gt']:,} "
-                f"ver={totals['n_ver']:,} rec={totals['n_rec']:,} ({totals['n_imgs']/max(dt,1e-6):.0f} img/s)",
+                f"ver={totals['n_ver']:,} rec={totals['n_rec']:,} dup_gt={totals['n_dup_gt']:,} "
+                f"({totals['n_imgs']/max(dt,1e-6):.0f} img/s)",
                 flush=True,
             )
 
@@ -191,7 +233,7 @@ def main() -> None:
         if buf:
             yield buf
 
-    pending = []
+    pending: set = set()
     done_cnt = 0
     max_in_flight = max(1, int(args.workers)) * 2
     with ProcessPoolExecutor(max_workers=max(1, int(args.workers))) as ex:
@@ -201,6 +243,7 @@ def main() -> None:
                 str(args.v2_labels_dir),
                 str(args.out_dir),
                 float(args.match_iou),
+                float(args.gt_dedup_iou),
                 float(args.score_lo),
                 float(args.score_hi),
                 float(args.ver_w_lo),
@@ -209,15 +252,17 @@ def main() -> None:
                 float(args.rec_w_hi),
                 bool(args.dry_run),
             )
-            pending.append(ex.submit(_process_chunk, task))
+            pending.add(ex.submit(_process_chunk, task))
             if len(pending) >= max_in_flight:
-                for fut in as_completed(pending[: args.workers]):
+                done_set, pending = wait(pending, return_when=FIRST_COMPLETED)
+                for fut in done_set:
                     done_cnt += 1
                     _merge(fut.result(), done_cnt)
-                pending = [f for f in pending if not f.done()]
-        for fut in as_completed(pending):
-            done_cnt += 1
-            _merge(fut.result(), done_cnt)
+        while pending:
+            done_set, pending = wait(pending, return_when=FIRST_COMPLETED)
+            for fut in done_set:
+                done_cnt += 1
+                _merge(fut.result(), done_cnt)
 
     dt = time.time() - t0
     stats = {
@@ -226,11 +271,13 @@ def main() -> None:
         "gt_boxes": totals["n_gt"],
         "verified_pseudo_boxes": totals["n_ver"],
         "recovered_dropped_pseudo_boxes": totals["n_rec"],
+        "deduped_gt_pseudo_boxes": totals["n_dup_gt"],
         "mean_weight_verified": (totals["w_ver_sum"] / totals["n_ver"]) if totals["n_ver"] > 0 else 0.0,
         "mean_weight_recovered": (totals["w_rec_sum"] / totals["n_rec"]) if totals["n_rec"] > 0 else 0.0,
         "elapsed_s": round(dt, 2),
         "params": {
             "match_iou": args.match_iou,
+            "gt_dedup_iou": args.gt_dedup_iou,
             "score_range": [args.score_lo, args.score_hi],
             "verified_weight_range": [args.ver_w_lo, args.ver_w_hi],
             "recovered_weight_range": [args.rec_w_lo, args.rec_w_hi],
