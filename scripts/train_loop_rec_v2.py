@@ -78,7 +78,10 @@ class FrozenHFTextTokenEncoder:
     @torch.no_grad()
     def encode_batch(self, texts: list[str]) -> tuple[torch.Tensor, torch.Tensor]:
         """Return ``(tokens [B, L, D], mask [B, L] bool)`` on ``self.device``."""
+        if len(self._cache) >= self.max_cache:
+            self._cache.clear()
         miss = list(dict.fromkeys(t for t in texts if t not in self._cache))
+        batch_local: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
         if miss:
             enc = self.tokenizer(
                 miss,
@@ -91,13 +94,13 @@ class FrozenHFTextTokenEncoder:
             hidden = out.last_hidden_state.detach()  # [M, L, D]
             mask = enc["attention_mask"].bool()
             for i, txt in enumerate(miss):
-                if len(self._cache) >= self.max_cache:
-                    # Simple bounded cache eviction
-                    self._cache.clear()
                 vlen = int(mask[i].sum().item())
-                self._cache[txt] = (hidden[i, : max(1, vlen)].to(dtype=torch.float16).cpu(), mask[i, : max(1, vlen)].cpu())
+                item = (hidden[i, : max(1, vlen)].to(dtype=torch.float16).cpu(), mask[i, : max(1, vlen)].cpu())
+                batch_local[txt] = item
+                if len(self._cache) < self.max_cache:
+                    self._cache[txt] = item
 
-        seqs = [self._cache[t] for t in texts]
+        seqs = [batch_local[t] if t in batch_local else self._cache[t] for t in texts]
         max_l = max(int(s[0].shape[0]) for s in seqs)
         bs = len(seqs)
         out_t = torch.zeros((bs, max_l, self.output_dim), device=self.device, dtype=torch.float32)
