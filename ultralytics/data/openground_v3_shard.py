@@ -232,3 +232,178 @@ def load_shard_manifest(manifest_path: Path) -> list[dict[str, Any]]:
             if s:
                 rows.append(json.loads(s))
     return rows
+
+
+def _letterbox_decode(
+    img_bytes: bytes,
+    imgsz: int,
+    bboxes: np.ndarray,
+    hflip_prob: float = 0.0,
+    rng: np.random.Generator | None = None,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Decode JPEG/PNG bytes, letterbox-resize to ``imgsz x imgsz``, and remap normalized ``cx,cy,w,h``."""
+    import cv2
+
+    buf = np.frombuffer(img_bytes, dtype=np.uint8)
+    img = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+    if img is None or img.size == 0:
+        return None
+    h0, w0 = img.shape[:2]
+    if h0 <= 0 or w0 <= 0:
+        return None
+
+    r = float(imgsz) / max(float(h0), float(w0))
+    new_w = max(1, int(round(w0 * r)))
+    new_h = max(1, int(round(h0 * r)))
+    if (new_w, new_h) != (w0, h0):
+        img = cv2.resize(img, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
+
+    pad_x = (imgsz - new_w) // 2
+    pad_y = (imgsz - new_h) // 2
+    canvas = np.full((imgsz, imgsz, 3), 114, dtype=np.uint8)
+    canvas[pad_y : pad_y + new_h, pad_x : pad_x + new_w] = img
+
+    boxes_out = bboxes.copy().astype(np.float32) if len(bboxes) else np.zeros((0, 4), dtype=np.float32)
+    if len(boxes_out):
+        scale_x = float(new_w) / float(imgsz)
+        scale_y = float(new_h) / float(imgsz)
+        off_x = float(pad_x) / float(imgsz)
+        off_y = float(pad_y) / float(imgsz)
+        boxes_out[:, 0] = boxes_out[:, 0] * scale_x + off_x
+        boxes_out[:, 1] = boxes_out[:, 1] * scale_y + off_y
+        boxes_out[:, 2] = boxes_out[:, 2] * scale_x
+        boxes_out[:, 3] = boxes_out[:, 3] * scale_y
+        np.clip(boxes_out, 0.0, 1.0, out=boxes_out)
+
+    if hflip_prob > 0.0 and (rng.random() if rng is not None else np.random.random()) < hflip_prob:
+        canvas = np.ascontiguousarray(canvas[:, ::-1, :])
+        if len(boxes_out):
+            boxes_out[:, 0] = 1.0 - boxes_out[:, 0]
+
+    # BGR -> RGB, HWC -> CHW (uint8 to minimize worker IPC bandwidth)
+    rgb = np.ascontiguousarray(canvas[:, :, ::-1].transpose(2, 0, 1))
+    return rgb, boxes_out
+
+
+def openground_v3_collate_fn(batch: list[dict[str, Any]]) -> dict[str, Any]:
+    """Collate ``OpenGroundV3ShardDataset`` samples into the Ultralytics/OpenLoopLoss batch dict."""
+    import torch
+
+    imgs = torch.stack([torch.from_numpy(item["img"]) for item in batch], dim=0)
+    batch_idx_list = []
+    cls_list = []
+    box_list = []
+    wt_list = []
+    for i, item in enumerate(batch):
+        n = int(len(item["cls"]))
+        if n == 0:
+            continue
+        batch_idx_list.append(torch.full((n,), float(i), dtype=torch.float32))
+        cls_list.append(torch.from_numpy(item["cls"]).float().view(n, 1))
+        box_list.append(torch.from_numpy(item["bboxes"]).float())
+        wt_list.append(torch.from_numpy(item["weights"]).float())
+
+    if batch_idx_list:
+        batch_idx = torch.cat(batch_idx_list, dim=0)
+        cls_t = torch.cat(cls_list, dim=0)
+        bboxes_t = torch.cat(box_list, dim=0)
+        weights_t = torch.cat(wt_list, dim=0)
+    else:
+        batch_idx = torch.zeros((0,), dtype=torch.float32)
+        cls_t = torch.zeros((0, 1), dtype=torch.float32)
+        bboxes_t = torch.zeros((0, 4), dtype=torch.float32)
+        weights_t = torch.zeros((0,), dtype=torch.float32)
+
+    return {
+        "img": imgs,
+        "batch_idx": batch_idx,
+        "cls": cls_t,
+        "bboxes": bboxes_t,
+        "soft_weights": weights_t,
+        "im_file": [item["key"] for item in batch],
+    }
+
+
+def build_openground_v3_dataloader(
+    manifest_path: str | Path,
+    *,
+    batch: int,
+    imgsz: int = 640,
+    workers: int = 8,
+    rank: int = 0,
+    world_size: int = 1,
+    hflip_prob: float = 0.5,
+    shuffle_buffer: int = 256,
+    default_weight: float = 1.0,
+    seed: int = 42,
+):
+    """Build a DDP- and worker-sharded ``DataLoader`` streaming OpenGround-v3 tar shards."""
+    import torch
+    from torch.utils.data import DataLoader, IterableDataset, get_worker_info
+
+    entries = load_shard_manifest(Path(manifest_path))
+    shard_paths = [str(e["shard"]) for e in entries if e.get("shard")]
+    total_samples = sum(int(e.get("num_samples", 0)) for e in entries)
+
+    class _ShardIterable(IterableDataset):
+        def __init__(self) -> None:
+            super().__init__()
+            self.epoch = 0
+            self.total_samples = total_samples
+            self.num_shards = len(shard_paths)
+
+        def set_epoch(self, epoch: int) -> None:
+            self.epoch = int(epoch)
+
+        def __len__(self) -> int:
+            return max(1, self.total_samples // max(1, int(world_size)))
+
+        def __iter__(self) -> Iterator[dict[str, Any]]:
+            wi = get_worker_info()
+            w_id = wi.id if wi is not None else 0
+            w_num = wi.num_workers if wi is not None else 1
+            global_id = int(rank) * w_num + w_id
+            global_num = max(1, int(world_size) * w_num)
+
+            rng = np.random.default_rng(int(seed) + self.epoch * 1009 + global_id)
+            perm = np.random.default_rng(int(seed) + self.epoch * 7919).permutation(len(shard_paths))
+            my_shards = [shard_paths[int(idx)] for pos, idx in enumerate(perm) if pos % global_num == global_id]
+
+            buf: list[dict[str, Any]] = []
+            for sp in my_shards:
+                p = Path(sp)
+                if not p.exists():
+                    continue
+                for sample in iter_tar_shard(p, default_weight=default_weight):
+                    dec = _letterbox_decode(sample.img_bytes, imgsz=imgsz, bboxes=sample.bboxes, hflip_prob=hflip_prob, rng=rng)
+                    if dec is None:
+                        continue
+                    img_chw, boxes_lb = dec
+                    item = {
+                        "key": sample.key,
+                        "img": img_chw,
+                        "cls": sample.cls,
+                        "bboxes": boxes_lb,
+                        "weights": sample.weights,
+                    }
+                    if shuffle_buffer > 1:
+                        buf.append(item)
+                        if len(buf) >= shuffle_buffer:
+                            j = int(rng.integers(0, len(buf)))
+                            yield buf.pop(j)
+                    else:
+                        yield item
+            rng.shuffle(buf)
+            yield from buf
+
+    ds = _ShardIterable()
+    loader = DataLoader(
+        ds,
+        batch_size=int(batch),
+        num_workers=int(workers),
+        pin_memory=torch.cuda.is_available(),
+        collate_fn=openground_v3_collate_fn,
+        drop_last=True,
+        persistent_workers=(int(workers) > 0),
+    )
+    return ds, loader

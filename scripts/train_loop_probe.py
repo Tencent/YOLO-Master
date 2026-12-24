@@ -396,6 +396,12 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Train and probe YOLO-Master-Loop on VOC-COCO Task-1.")
     parser.add_argument("--cfg", type=str, default="ultralytics/cfg/models/loop/yolo_master_loop_s.yaml")
     parser.add_argument("--data", type=str, required=True, help="Path to voc_coco_t1.yaml.")
+    parser.add_argument(
+        "--shard-manifest",
+        type=str,
+        default="",
+        help="Optional OpenGround-v3 tar shard manifest (.jsonl/.parquet); bypasses train.txt and labels.cache.",
+    )
     parser.add_argument("--obj-neg-mode", type=str, default="loop_geo", choices=["loop_geo", "ema_soft", "bce"])
     parser.add_argument("--num-steps", type=int, default=2, help="Loop steps K (1 for B1, 2 for Ours-F).")
     parser.add_argument("--epochs", type=int, default=100)
@@ -714,15 +720,33 @@ def main() -> None:
         _uds.get_hash = lambda _paths, _h=trust_hash: _h
         if is_main:
             print(f"[CacheFast] Trusting pre-verified labels.cache hash={trust_hash[:12]} (skipping stat loop).")
-    # Build/load dataset cache strictly on rank 0 first to avoid 8-rank race/deadlock on VePFS.
-    if world_size > 1 and not is_main:
-        dist.barrier()
-    train_dataset = build_yolo_dataset(
-        cfg=hyp, img_path=data_dict["train"], batch=per_gpu_batch, data=data_dict, mode="train", rect=False, stride=32
-    )
-    if world_size > 1 and is_main:
-        dist.barrier()
-    train_loader = build_dataloader(train_dataset, batch=per_gpu_batch, workers=args.workers, shuffle=True, rank=rank)
+    if args.shard_manifest:
+        from ultralytics.data.openground_v3_shard import build_openground_v3_dataloader
+
+        train_dataset, train_loader = build_openground_v3_dataloader(
+            args.shard_manifest,
+            batch=per_gpu_batch,
+            imgsz=int(args.imgsz),
+            workers=int(args.workers),
+            rank=rank,
+            world_size=world_size,
+            hflip_prob=float(getattr(hyp, "fliplr", 0.5)),
+        )
+        if is_main:
+            print(
+                f"[OpenGround-v3] Streaming {train_dataset.total_samples:,} imgs from "
+                f"{train_dataset.num_shards} sequential tar shards (0 os.stat loops!)."
+            )
+    else:
+        # Build/load dataset cache strictly on rank 0 first to avoid 8-rank race/deadlock on VePFS.
+        if world_size > 1 and not is_main:
+            dist.barrier()
+        train_dataset = build_yolo_dataset(
+            cfg=hyp, img_path=data_dict["train"], batch=per_gpu_batch, data=data_dict, mode="train", rect=False, stride=32
+        )
+        if world_size > 1 and is_main:
+            dist.barrier()
+        train_loader = build_dataloader(train_dataset, batch=per_gpu_batch, workers=args.workers, shuffle=True, rank=rank)
 
     val_loader = None
     has_open_val = "val_open_labels" in data_dict
@@ -1079,6 +1103,8 @@ def main() -> None:
             if is_main:
                 print(f"[Epoch {epoch + 1:03d}] Closing Mosaic augmentation for final {args.close_mosaic} epochs.")
 
+        if hasattr(train_dataset, "set_epoch"):
+            train_dataset.set_epoch(epoch)
         if world_size > 1 and hasattr(train_loader, "sampler") and hasattr(train_loader.sampler, "set_epoch"):
             train_loader.sampler.set_epoch(epoch)
 
