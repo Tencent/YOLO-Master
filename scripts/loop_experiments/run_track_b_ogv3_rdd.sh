@@ -42,8 +42,18 @@ case "$TEACHER" in
     ;;
 esac
 
-if [[ -z "$STUDENT_CFG" || -z "$TEACHER_CKPT" ]]; then
-  echo "Usage: TIER=... TEACHER=ultra_v10|hyper STUDENT_CFG=<768d.yaml> TEACHER_CKPT=<path.pt> $0" >&2
+if [[ -z "$STUDENT_CFG" ]]; then
+  case "$TIER" in
+    nano)   STUDENT_CFG="ultralytics/cfg/models/loop/yolo_master_loop_fastvit_n_v10_768d.yaml" ;;
+    small)  STUDENT_CFG="ultralytics/cfg/models/loop/yolo_master_loop_fastvit_s_v10_768d.yaml" ;;
+    medium) STUDENT_CFG="ultralytics/cfg/models/loop/yolo_master_loop_fastvit_m_v10_768d.yaml" ;;
+    large)  STUDENT_CFG="ultralytics/cfg/models/loop/yolo_master_loop_fastvit_l320_v10_768d.yaml" ;;
+    xlarge) STUDENT_CFG="ultralytics/cfg/models/loop/yolo_master_loop_fastvit_x_v10_768d.yaml" ;;
+    *) echo "Unknown TIER='$TIER' (expected: nano|small|medium|large|xlarge)" >&2; exit 1 ;;
+  esac
+fi
+if [[ -z "$TEACHER_CKPT" ]]; then
+  echo "Usage: TIER=... TEACHER=ultra_v10|hyper TEACHER_CKPT=<path.pt> [STUDENT_CFG=<768d.yaml>] $0" >&2
   exit 1
 fi
 

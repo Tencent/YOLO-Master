@@ -1055,9 +1055,51 @@ def main() -> None:
         t_proto_key = next((k for k in t_sd if k.endswith(".prototypes")), None)
         t_nc = int(t_sd[t_proto_key].shape[0]) if t_proto_key is not None else nc
         family_teacher = LoopDetectionModel(args.teacher_cfg, nc=t_nc, verbose=False)
+        # Auto-enable Ultra-v10 / Hyper Loop attributes present in teacher checkpoint (avoid silent skip).
+        t_lb = family_teacher.get_loop_block()
+        if t_lb is not None:
+            has_t_p5 = any(".p5_ctx_to_p4." in k or ".p5_ctx_to_p3." in k for k in t_sd)
+            has_t_sg = any(".step_bias" in k for k in t_sd)
+            has_t_hi = any(k.endswith(".high_step_alpha") for k in t_sd)
+            if has_t_p5 and getattr(t_lb, "p5_ctx_to_p4", None) is None:
+                import torch.nn as _nn
+
+                c_t = int(t_lb.channels)
+                t_lb.use_p5_broadcast = True
+                t_lb.p5_ctx_to_p4 = _nn.Conv2d(c_t, c_t, 1, bias=True)
+                t_lb.p5_ctx_to_p3 = _nn.Conv2d(c_t, c_t, 1, bias=True)
+            if has_t_sg and not getattr(t_lb, "use_step_gates", False):
+                import torch.nn as _nn
+                from ultralytics.nn.modules.loop import _DenseSoftGate
+
+                t_lb.use_step_gates = True
+                t_lb.gates = _nn.ModuleList(
+                    _DenseSoftGate(
+                        t_lb.channels,
+                        max_steps=t_lb.max_steps,
+                        use_dw_ctx=True,
+                        step_bias_init=t_lb.scale_step_bias[i],
+                    )
+                    for i in range(3)
+                )
+                t_lb.reuse_sem_topk_idx = True
+            if has_t_hi and getattr(t_lb, "high_step_alpha", None) is None:
+                import torch.nn as _nn
+
+                n_hi_t = max(1, t_lb.max_steps - 2)
+                t_lb.high_step_alpha = _nn.Parameter(torch.zeros((n_hi_t, 3), dtype=torch.float32))
+            if has_t_p5 or has_t_sg or has_t_hi:
+                t_lb.res_clamp = 50.0
         family_teacher.load_state_dict(t_sd, strict=False)
         if args.text_prototypes:
-            family_teacher.model[-1].set_text_prototypes(model.model[-1].prototypes.detach().cpu())
+            s_proto = model.model[-1].prototypes.detach().cpu()
+            t_proto = family_teacher.model[-1].prototypes.detach().cpu()
+            if int(s_proto.shape[-1]) != int(t_proto.shape[-1]):
+                raise ValueError(
+                    f"[FamilyKD] Text prototype dim mismatch: student={s_proto.shape[-1]}d vs teacher={t_proto.shape[-1]}d. "
+                    f"Use a matching {t_proto.shape[-1]}d student YAML for RDD distillation."
+                )
+            family_teacher.model[-1].set_text_prototypes(s_proto)
         family_teacher.set_loop_steps(args.num_steps)
         family_teacher.to(device).eval()
         for p in family_teacher.parameters():

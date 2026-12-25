@@ -1,0 +1,13 @@
+# YOLO-Master-Loop-N-v10-768d (Track B Nano: FastViT-T8 + C=128 + max_steps=4 + 768-d V3-SemFB + Box Shortcut)
+# Aligned to Ultra-v10 / Hyper-RADIOv4 768-d MobileCLIP2-S4 hypersphere for top-down RDD distillation.
+
+nc: 365
+scales:
+  n: [1.0, 1.0, 1024]
+
+backbone:
+  - [-1, 1, MobileCLIP2Backbone, ["fastvit_t8", 128, "timm_in1k"]] # 0: FastViT-T8 -> C=128
+
+head:
+  - [-1, 1, SharedLoopBlock, [128, 2, 4, 4, True, 768]] # 1: C=128, K=2, max_steps=4, 4 heads, 768-d V3-SemFB
+  - [-1, 1, OpenCodaHead, [nc, 128, 16, "text", 768, True, True]] # 2: 768-d + RepRTA + Box Shortcut
