@@ -5,7 +5,7 @@ set -euo pipefail
 # Isolates every internal structural decision inside SharedLoopBlock at minimal GPU cost.
 #
 # Usage:
-#   MODE=full|shared_bn|no_f0|no_fb|no_semfb|no_step_gates|no_p5_bcast|no_hi_alpha|no_res_clamp|unshared|all \
+#   MODE=full|shared_bn|no_f0|no_fb|no_semfb|no_step_gates|no_p5_bcast|no_hi_alpha|no_res_clamp|unshared|no_reprta|box_shortcut|nms_free|all \
 #     [EPOCHS=6] [BATCH=256] bash scripts/loop_experiments/run_loop_module_ablation_s.sh
 
 MODE="${MODE:-full}"
@@ -24,6 +24,8 @@ CFG_FULL="ultralytics/cfg/models/loop/yolo_master_loop_fastvit_v3_semfb.yaml"
 CFG_NO_FB="ultralytics/cfg/models/loop/yolo_master_loop_fastvit_s_ablate_no_fb.yaml"
 CFG_NO_SEMFB="ultralytics/cfg/models/loop/yolo_master_loop_fastvit_s_ablate_no_semfb.yaml"
 CFG_UNSHARED="ultralytics/cfg/models/loop/yolo_master_loop_b2_unshared.yaml"
+CFG_NO_REPRTA="ultralytics/cfg/models/loop/yolo_master_loop_fastvit_s_ablate_no_reprta.yaml"
+CFG_BOX_SC="ultralytics/cfg/models/loop/yolo_master_loop_fastvit_s_ablate_box_shortcut.yaml"
 
 cd "$REPO"
 export PYTHONPATH="$REPO:${PYTHONPATH:-}"
@@ -45,6 +47,9 @@ run_one() {
     no_hi_alpha)   extra=(--p5-broadcast --use-step-gates --reuse-sem-topk-idx --res-clamp 50.0) ;;
     no_res_clamp)  extra=(--p5-broadcast --use-step-gates --reuse-sem-topk-idx --high-step-alpha-init 0.0 --res-clamp 0.0) ;;
     unshared)      cfg="$CFG_UNSHARED"; extra=() ;;
+    no_reprta)     cfg="$CFG_NO_REPRTA" ;;
+    box_shortcut)  cfg="$CFG_BOX_SC" ;;
+    nms_free)      extra+=(--nms-free --lambda-o2o "${LAMBDA_O2O:-0.5}") ;;
     *)
       echo "Unknown MODE='$m'" >&2
       exit 1
@@ -73,7 +78,7 @@ run_one() {
 
 if [[ "$MODE" == "all" ]]; then
   i=0
-  for m in full shared_bn no_f0 no_fb no_semfb no_step_gates no_p5_bcast no_hi_alpha no_res_clamp unshared; do
+  for m in full shared_bn no_f0 no_fb no_semfb no_step_gates no_p5_bcast no_hi_alpha no_res_clamp unshared no_reprta box_shortcut nms_free; do
     run_one "$m" "$((BASE_PORT + i))"
     i=$((i + 1))
   done

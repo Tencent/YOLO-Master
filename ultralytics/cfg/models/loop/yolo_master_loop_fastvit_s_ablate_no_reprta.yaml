@@ -1,0 +1,11 @@
+# Small ablation: OpenCodaHead with use_reprta=False (frozen text prototypes, no RepRTA adapter)
+nc: 365
+scales:
+  s: [1.0, 1.0, 1024]
+
+backbone:
+  - [-1, 1, MobileCLIP2Backbone, ["fastvit_mci0", 256, "mobileclip2_s0"]]
+
+head:
+  - [-1, 1, SharedLoopBlock, [256, 2, 4, 4, True, 512]]
+  - [-1, 1, OpenCodaHead, [nc, 256, 16, "text", 512, False]]
