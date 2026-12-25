@@ -532,6 +532,9 @@ def main() -> None:
     parser.add_argument(
         "--disable-f0", action="store_true", help="Ablation: disable Prelude F0 input injection for t>=2."
     )
+    parser.add_argument(
+        "--disable-film", action="store_true", help="Ablation: disable StepFiLM modulation (gamma=0, beta=0, alpha=1)."
+    )
     parser.add_argument("--shared-bn", action="store_true", help="Ablation: force Shared BN across all loop steps.")
     parser.add_argument(
         "--freeze-obj",
@@ -637,6 +640,13 @@ def main() -> None:
         type=float,
         default=1.0,
         help="Weight for Top-Down Family Distillation loss (hyperspherical emb + soft KL + obj).",
+    )
+    parser.add_argument(
+        "--rdd-mode",
+        type=str,
+        default="full",
+        choices=["full", "traj", "final", "feat"],
+        help="Table D RDD ablation mode: full (emb+kl+obj+dyn), traj (emb+kl+obj), final (kl+obj), feat (emb only).",
     )
     parser.add_argument(
         "--distill-temp",
@@ -845,6 +855,7 @@ def main() -> None:
     model.set_loop_steps(args.num_steps)
     if (
         args.disable_f0
+        or args.disable_film
         or args.shared_bn
         or args.scale_damp
         or args.p5_broadcast
@@ -865,6 +876,8 @@ def main() -> None:
             if isinstance(mod, SharedLoopBlock):
                 if args.disable_f0:
                     mod.disable_input_injection = True
+                if getattr(args, "disable_film", False):
+                    mod.disable_film = True
                 if damp_vals is not None:
                     mod.scale_damp = damp_vals
                 if args.p5_broadcast and not mod.use_p5_broadcast:
@@ -1435,11 +1448,16 @@ def main() -> None:
                         l_kl_kd = s_sim.sum() * 0.0
                         l_dyn_kd = s_emb.sum() * 0.0
                     l_obj_kd = torch.nn.functional.mse_loss(s_obj, t_obj)
+                    if args.rdd_mode == "feat":
+                        rdd_loss = l_emb_kd
+                    elif args.rdd_mode == "final":
+                        rdd_loss = 0.5 * l_kl_kd + l_obj_kd
+                    elif args.rdd_mode == "traj":
+                        rdd_loss = l_emb_kd + 0.5 * l_kl_kd + l_obj_kd
+                    else:
+                        rdd_loss = l_emb_kd + 0.5 * l_kl_kd + l_obj_kd + l_dyn_kd
                     bs_cur = float(batch["img"].shape[0])
-                    loss = (
-                        loss
-                        + float(args.teacher_distill_weight) * (l_emb_kd + 0.5 * l_kl_kd + l_obj_kd + l_dyn_kd) * bs_cur
-                    )
+                    loss = loss + float(args.teacher_distill_weight) * rdd_loss * bs_cur
                 if dense_teacher is not None and dense_distiller is not None and args.dense_teacher_weight > 0.0:
                     with torch.no_grad():
                         t_dense_map = dense_teacher(batch["img"])

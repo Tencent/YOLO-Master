@@ -670,7 +670,12 @@ class SharedLoopBlock(nn.Module):
         d5 = d5 + self.bu_p4_to_p5(d4, step=step)
 
         # 3. Step-conditioned FiLM modulation + dense soft-gated residual update
-        film_params = self.step_film(step, device=h3.device, dtype=h3.dtype)
+        if getattr(self, "disable_film", False):
+            zero_s = torch.zeros(1, h3.shape[1], 1, 1, device=h3.device, dtype=h3.dtype)
+            one_s = torch.ones(1, h3.shape[1], 1, 1, device=h3.device, dtype=h3.dtype)
+            film_params = [(zero_s, zero_s, one_s) for _ in range(3)]
+        else:
+            film_params = self.step_film(step, device=h3.device, dtype=h3.dtype)
         damp = self.scale_damp if (self.scale_damp is not None and step >= 1) else None
         h_next: list[torch.Tensor] = []
         for idx, (h_s, d_s, (gamma, beta, alpha)) in enumerate(zip((h3, h4, h5), (d3, d4, d5), film_params)):

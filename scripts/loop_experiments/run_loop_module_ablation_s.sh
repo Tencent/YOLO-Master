@@ -5,7 +5,7 @@ set -euo pipefail
 # Isolates every internal structural decision inside SharedLoopBlock at minimal GPU cost.
 #
 # Usage:
-#   MODE=full|shared_bn|no_f0|no_fb|no_semfb|no_step_gates|no_p5_bcast|no_hi_alpha|no_res_clamp|unshared|no_reprta|box_shortcut|nms_free|all \
+#   MODE=full|shared_bn|no_f0|no_film|no_fb|no_semfb|no_step_gates|no_p5_bcast|no_hi_alpha|no_res_clamp|unshared|no_reprta|box_shortcut|nms_free|all \
 #     [EPOCHS=6] [BATCH=256] bash scripts/loop_experiments/run_loop_module_ablation_s.sh
 
 MODE="${MODE:-full}"
@@ -40,6 +40,7 @@ run_one() {
     full)          ;;
     shared_bn)     extra+=(--shared-bn) ;;
     no_f0)         extra+=(--disable-f0) ;;
+    no_film)       extra+=(--disable-film) ;;
     no_fb)         cfg="$CFG_NO_FB" ;;
     no_semfb)      cfg="$CFG_NO_SEMFB" ;;
     no_step_gates) extra=(--p5-broadcast --reuse-sem-topk-idx --high-step-alpha-init 0.0 --res-clamp 50.0) ;;
