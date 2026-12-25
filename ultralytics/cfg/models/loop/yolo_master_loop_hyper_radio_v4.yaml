@@ -8,7 +8,7 @@ scales:
   h: [1.0, 1.0, 1024]
 
 backbone:
-  - [-1, 1, RADIOPreludeBackbone, ["/comp_robot/home/xu.lin/ckpts/C-RADIOv4-SO400M", 512, True, 4]] # 0: frozen+last-4 blocks -> C=512
+  - [-1, 1, RADIOPreludeBackbone, ['"/comp_robot/home/xu.lin/ckpts/C-RADIOv4-SO400M"', 512, True, 4]] # 0: frozen+last-4 blocks -> C=512
 
 head:
   - [-1, 1, SharedLoopBlock, [512, 2, 2, 8, True, 768]] # 1: C=512, K=2, 8 heads, V3-SemFB (768-d)
