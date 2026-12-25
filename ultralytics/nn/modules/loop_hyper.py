@@ -105,9 +105,25 @@ class RADIOPreludeBackbone(nn.Module):
             n_unfreeze = max(0, int(unfreeze_last_blocks))
             if n_unfreeze > 0:
                 blocks = self._find_transformer_blocks(self.encoder)
+                if not blocks:
+                    raise RuntimeError(
+                        f"Requested unfreeze_last_blocks={n_unfreeze}, but no transformer blocks found on "
+                        f"{type(self.encoder).__name__}."
+                    )
                 for blk in blocks[-n_unfreeze:]:
                     for p in blk.parameters():
                         p.requires_grad = True
+                # Also unfreeze final trunk norm if present right after the blocks.
+                for owner in (
+                    getattr(getattr(self.encoder, "radio_model", None), "model", None),
+                    getattr(self.encoder, "model", None),
+                    self.encoder,
+                ):
+                    norm = getattr(owner, "norm", None) if owner is not None else None
+                    if isinstance(norm, nn.Module):
+                        for p in norm.parameters():
+                            p.requires_grad = True
+                        break
 
     @staticmethod
     def _infer_embed_dim(encoder: nn.Module) -> int:
@@ -129,10 +145,20 @@ class RADIOPreludeBackbone(nn.Module):
 
     @staticmethod
     def _find_transformer_blocks(encoder: nn.Module) -> list[nn.Module]:
-        """Locate the deepest ModuleList of transformer blocks for partial unfreezing."""
+        """Locate transformer block sequence for partial unfreezing (supports ModuleList and Sequential)."""
+        explicit_paths = (
+            getattr(getattr(getattr(encoder, "radio_model", None), "model", None), "blocks", None),
+            getattr(getattr(encoder, "model", None), "blocks", None),
+            getattr(encoder, "blocks", None),
+            getattr(getattr(encoder, "encoder", None), "layers", None),
+            getattr(getattr(encoder, "encoder", None), "layer", None),
+        )
+        for cand in explicit_paths:
+            if isinstance(cand, (nn.ModuleList, nn.Sequential)) and len(cand) > 0:
+                return list(cand)
         best: list[nn.Module] = []
         for mod in encoder.modules():
-            if isinstance(mod, nn.ModuleList) and len(mod) > len(best):
+            if isinstance(mod, (nn.ModuleList, nn.Sequential)) and len(mod) > len(best):
                 best = list(mod)
         return best
 
