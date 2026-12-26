@@ -28,17 +28,17 @@ case "$TIER" in
     ;;
   small)
     CFG="ultralytics/cfg/models/loop/yolo_master_loop_fastvit_v3_semfb.yaml"
-    BATCH="${BATCH:-256}"; EPOCHS="${EPOCHS:-15}"; CLOSE_MOSAIC="${CLOSE_MOSAIC:-4}"
+    BATCH="${BATCH:-128}"; EPOCHS="${EPOCHS:-15}"; CLOSE_MOSAIC="${CLOSE_MOSAIC:-4}"
     LR0="${LR0:-4e-4}"; BB_LR="${BB_LR:-0.1}"
     ;;
   medium)
     CFG="ultralytics/cfg/models/loop/yolo_master_loop_fastvit_m_v3_semfb.yaml"
-    BATCH="${BATCH:-192}"; EPOCHS="${EPOCHS:-15}"; CLOSE_MOSAIC="${CLOSE_MOSAIC:-4}"
+    BATCH="${BATCH:-128}"; EPOCHS="${EPOCHS:-15}"; CLOSE_MOSAIC="${CLOSE_MOSAIC:-4}"
     LR0="${LR0:-4e-4}"; BB_LR="${BB_LR:-0.1}"
     ;;
   large)
     CFG="ultralytics/cfg/models/loop/yolo_master_loop_fastvit_l320_v3_semfb.yaml"
-    BATCH="${BATCH:-160}"; EPOCHS="${EPOCHS:-15}"; CLOSE_MOSAIC="${CLOSE_MOSAIC:-4}"
+    BATCH="${BATCH:-96}"; EPOCHS="${EPOCHS:-15}"; CLOSE_MOSAIC="${CLOSE_MOSAIC:-4}"
     LR0="${LR0:-4e-4}"; BB_LR="${BB_LR:-0.1}"
     ;;
   xlarge)

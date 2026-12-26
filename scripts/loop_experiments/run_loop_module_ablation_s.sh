@@ -11,7 +11,7 @@ set -euo pipefail
 MODE="${MODE:-full}"
 EPOCHS="${EPOCHS:-6}"
 CLOSE_MOSAIC="${CLOSE_MOSAIC:-2}"
-BATCH="${BATCH:-256}"
+BATCH="${BATCH:-128}"
 NPROC="${NPROC:-8}"
 BASE_PORT="${BASE_PORT:-29810}"
 
@@ -79,7 +79,7 @@ run_one() {
 
 if [[ "$MODE" == "all" ]]; then
   i=0
-  for m in full shared_bn no_f0 no_fb no_semfb no_step_gates no_p5_bcast no_hi_alpha no_res_clamp unshared no_reprta box_shortcut nms_free; do
+  for m in full shared_bn no_f0 no_film no_fb no_semfb no_step_gates no_p5_bcast no_hi_alpha no_res_clamp unshared no_reprta box_shortcut nms_free; do
     run_one "$m" "$((BASE_PORT + i))"
     i=$((i + 1))
   done
