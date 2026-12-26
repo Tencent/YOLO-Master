@@ -1,0 +1,11 @@
+# Small ablation: SharedLoopBlock with use_feedback=True, sem_fb_dim=0 (geometric feedback only, no V3-SemFB)
+nc: 365
+scales:
+  s: [1.0, 1.0, 1024]
+
+backbone:
+  - [-1, 1, MobileCLIP2Backbone, ["fastvit_mci0", 256, "mobileclip2_s0"]]
+
+head:
+  - [-1, 1, SharedLoopBlock, [256, 2, 4, 4, True, 0]]
+  - [-1, 1, OpenCodaHead, [nc, 256, 16, "text", 512, True]]

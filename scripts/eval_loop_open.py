@@ -158,6 +158,7 @@ def evaluate_checkpoint(
     shared_bn: bool = False,
     disable_f0: bool = False,
     text_prototypes: str = "",
+    use_norm_energy: bool = False,
 ) -> dict[str, float]:
     """Run full Gate 1 + Gate 2 evaluation on ``val2017_open``."""
     device = torch.device(device_str if torch.cuda.is_available() else "cpu")
@@ -184,6 +185,36 @@ def evaluate_checkpoint(
     else:
         sd = state
     sd = {k: v for k, v in sd.items() if not k.startswith("criterion.")}
+    if any(".experts." in k or ".router." in k for k in sd if ".backbone." in k):
+        from ultralytics.nn.peft.molora import MoLoRAConfig, get_peft_molora_model
+
+        bb = model.model[0].backbone
+        target_names = [
+            n
+            for n, m in bb.named_modules()
+            if (
+                ("stages_2" in n or "stages_3" in n)
+                and any(tok in n for tok in (".mlp.fc1", ".mlp.fc2"))
+                and isinstance(m, torch.nn.Conv2d)
+                and m.groups == 1
+            )
+        ]
+        lora_a_keys = [k for k in sd if ".backbone." in k and ".experts.0.lora_A.weight" in k]
+        r = int(sd[lora_a_keys[0]].shape[0]) if lora_a_keys else 8
+        e = max(int(k.split(".experts.")[1].split(".")[0]) for k in sd if ".backbone." in k and ".experts." in k) + 1
+        get_peft_molora_model(
+            bb,
+            MoLoRAConfig(
+                r=r,
+                alpha=float(r * 2),
+                num_experts=e,
+                top_k=min(2, e),
+                router_type="linear",
+                target_modules=target_names,
+                balance_loss_coef=0.01,
+            ),
+        )
+        model.to(device)
     cur_sd = model.state_dict()
     sd = {k: v for k, v in sd.items() if k in cur_sd and cur_sd[k].shape == v.shape}
     model.load_state_dict(sd, strict=False)
@@ -191,6 +222,7 @@ def evaluate_checkpoint(
         blob = torch.load(text_prototypes, map_location="cpu", weights_only=False)
         emb = blob["embeddings"] if isinstance(blob, dict) else blob
         model.model[-1].set_text_prototypes(emb.to(device))
+        model.model[-1].fuse_text_adapter()
     if shared_bn or disable_f0:
         from ultralytics.nn.modules.loop import SharedLoopBlock, StepPrivateBN
 
@@ -208,7 +240,17 @@ def evaluate_checkpoint(
     owod_preds, owod_gts = [], []
 
     obj_l, km_l, um_l, bm_l = [], [], [], []
-    sunk_l, sfn_l, uunk_l, ufn_l, ek_l, conf_l, ood_lbl_l = [], [], [], [], [], [], []
+    sunk_l, sunk_norm_l, sfn_l, uunk_l, uunk_norm_l, ufn_l, ek_l, conf_l, ood_lbl_l = (
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+    )
     de_clear_k, de_hard_k, de_unk = [], [], []
     drift_clear_k, drift_hard_k, drift_unk = [], [], []
 
@@ -224,8 +266,10 @@ def evaluate_checkpoint(
         max_p, max_cls = cls_probs.max(dim=-1)  # [B, N]
         obj_k = out["obj_last"]  # [B, N]
         s_unk = out.get("S_unk", out["U_unk"])  # [B, N]
+        s_unk_norm = out.get("S_unk_norm", s_unk)  # [B, N]
         s_fn = out.get("S_fn", out["U_fn"])  # [B, N]
         u_unk = out["U_unk"]  # [B, N]
+        u_unk_norm = out.get("U_unk_norm", u_unk)  # [B, N]
         u_fn = out["U_fn"]  # [B, N]
         e_k = out["E_K"]  # [B, N]
         delta_e = out["delta_E"]  # [B, N]
@@ -252,8 +296,10 @@ def evaluate_checkpoint(
             c_cls = max_cls[i, keep].cpu().numpy()
             c_conf = c_obj * c_maxp
             c_sunk = s_unk[i, keep].cpu().numpy()
+            c_sunk_norm = s_unk_norm[i, keep].cpu().numpy()
             c_sfn = s_fn[i, keep].cpu().numpy()
             c_uunk = u_unk[i, keep].cpu().numpy()
+            c_uunk_norm = u_unk_norm[i, keep].cpu().numpy()
             c_ufn = u_fn[i, keep].cpu().numpy()
             c_ek = e_k[i, keep].cpu().numpy()
             c_de = delta_e[i, keep].cpu().numpy()
@@ -301,8 +347,10 @@ def evaluate_checkpoint(
             fg = km | um
             if fg.any():
                 sunk_l.append(c_sunk[fg])
+                sunk_norm_l.append(c_sunk_norm[fg])
                 sfn_l.append(c_sfn[fg])
                 uunk_l.append(c_uunk[fg])
+                uunk_norm_l.append(c_uunk_norm[fg])
                 ufn_l.append(c_ufn[fg])
                 ek_l.append(c_ek[fg])
                 conf_l.append(1.0 - c_maxp[fg])
@@ -324,7 +372,8 @@ def evaluate_checkpoint(
 
             # 4. OWOD predictions (mutually exclusive: Known if c_conf >= thresh, else Unknown if u_unk >= thresh)
             is_known_pred = c_conf >= known_conf_thresh
-            is_unk_pred = (~is_known_pred) & (c_uunk >= unk_score_thresh)
+            active_uunk = c_uunk_norm if use_norm_energy else c_uunk
+            is_unk_pred = (~is_known_pred) & (active_uunk >= unk_score_thresh)
             owod_preds.append({"known_boxes": cb[is_known_pred], "unknown_boxes": cb[is_unk_pred]})
             owod_gts.append({"known_boxes": gk, "unknown_boxes": gu})
 
@@ -349,8 +398,10 @@ def evaluate_checkpoint(
 
     y_ood = np.concatenate(ood_lbl_l)
     m_sunk = compute_auroc_fpr95(np.concatenate(sunk_l), y_ood)
+    m_sunk_norm = compute_auroc_fpr95(np.concatenate(sunk_norm_l), y_ood)
     m_sfn = compute_auroc_fpr95(np.concatenate(sfn_l), y_ood)
     m_uunk = compute_auroc_fpr95(np.concatenate(uunk_l), y_ood)
+    m_uunk_norm = compute_auroc_fpr95(np.concatenate(uunk_norm_l), y_ood)
     m_ufn = compute_auroc_fpr95(np.concatenate(ufn_l), y_ood)
     m_ek = compute_auroc_fpr95(np.concatenate(ek_l), y_ood)
     m_conf = compute_auroc_fpr95(np.concatenate(conf_l), y_ood)
@@ -370,10 +421,14 @@ def evaluate_checkpoint(
         "fpr95_E_K": m_ek["fpr95"],
         "auroc_S_unk": m_sunk["auroc"],
         "fpr95_S_unk": m_sunk["fpr95"],
+        "auroc_S_unk_norm": m_sunk_norm["auroc"],
+        "fpr95_S_unk_norm": m_sunk_norm["fpr95"],
         "auroc_S_fn": m_sfn["auroc"],
         "fpr95_S_fn": m_sfn["fpr95"],
         "auroc_U_unk": m_uunk["auroc"],
         "fpr95_U_unk": m_uunk["fpr95"],
+        "auroc_U_unk_norm": m_uunk_norm["auroc"],
+        "fpr95_U_unk_norm": m_uunk_norm["fpr95"],
         "auroc_U_fn": m_ufn["auroc"],
         "fpr95_U_fn": m_ufn["fpr95"],
         "dE_clear_known": float(np.concatenate(de_clear_k).mean()) if de_clear_k else 0.0,
@@ -400,6 +455,9 @@ def main() -> None:
     parser.add_argument("--shared-bn", action="store_true")
     parser.add_argument("--disable-f0", action="store_true")
     parser.add_argument("--text-prototypes", type=str, default="")
+    parser.add_argument("--use-norm-energy", action="store_true", help="Use Nc/tau-invariant U_unk_norm for OWOD unknown gating.")
+    parser.add_argument("--known-conf-thresh", type=float, default=0.25)
+    parser.add_argument("--unk-score-thresh", type=float, default=0.25)
     parser.add_argument("--out-json", type=Path, default=None)
     args = parser.parse_args()
 
@@ -411,10 +469,13 @@ def main() -> None:
         batch_size=args.batch,
         imgsz=args.imgsz,
         nms_iou=args.nms_iou,
+        known_conf_thresh=args.known_conf_thresh,
+        unk_score_thresh=args.unk_score_thresh,
         max_batches=args.max_batches,
         shared_bn=args.shared_bn,
         disable_f0=args.disable_f0,
         text_prototypes=args.text_prototypes,
+        use_norm_energy=args.use_norm_energy,
     )
     print(json.dumps(res, indent=2))
     if args.out_json is not None:

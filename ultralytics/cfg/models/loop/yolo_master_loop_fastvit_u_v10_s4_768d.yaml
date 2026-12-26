@@ -1,0 +1,14 @@
+# YOLO-Master-Loop-U-v10-S4-768d (max_steps=4 independent Step-Private BN/FiLM slots for monotonic K=1..4 scaling)
+# Keeps exact MobileCLIP2-S4 768-d + C=384 topology for warm-start from Soup v8 while eliminating
+# K=3/4 BN slot collision on slot 1. Pair with OpenGround-v3 shards + Super50K DAG + soft weights.
+
+nc: 365
+scales:
+  u: [1.0, 1.0, 1024]
+
+backbone:
+  - [-1, 1, MobileCLIP2Backbone, ["fastvit_mci4", 384, "mobileclip2_s4"]] # 0: MobileCLIP2-S4 -> C=384
+
+head:
+  - [-1, 1, SharedLoopBlock, [384, 2, 4, 6, True, 768]] # 1: C=384, K=2, max_steps=4, 6 heads, V3-SemFB (768-d)
+  - [-1, 1, OpenCodaHead, [nc, 384, 16, "text", 768, True, True]] # 2: 768-d MobileCLIP2-S4 + RepRTA + Box Shortcut

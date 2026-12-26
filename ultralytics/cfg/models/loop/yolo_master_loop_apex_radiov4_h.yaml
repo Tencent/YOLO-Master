@@ -1,0 +1,17 @@
+# YOLOOP-Apex (A-tier Flagship: C-RADIOv4-H Prelude + C=640 Loop + max_steps=4 + 768-d SemFB)
+# Scales beyond Hyper (451.2M, C-RADIOv4-SO400M) using NVIDIA C-RADIOv4-H (~631-653M, SigLIP2+DINOv3+SAM3)
+# with ViTDet-style [P3/8, P4/16, P5/32] pyramid adapter, widened SharedLoopBlock (C=640, 10 heads, head_dim=64),
+# and 4 independent Step-Private BN/FiLM slots (max_steps=4) for monotonic K=1..4 test-time scaling.
+# Text space aligns to native MobileCLIP2-S4 (768-d); Mode C attaches local Qwen3-0.6B/1.7B dual-text.
+# Status: DRAFT (pre-stage C-RADIOv4-H to /comp_robot/home/xu.lin/ckpts/C-RADIOv4-H before launching).
+
+nc: 365
+scales:
+  a: [1.0, 1.0, 1024]
+
+backbone:
+  - [-1, 1, RADIOPreludeBackbone, ['"/comp_robot/home/xu.lin/ckpts/C-RADIOv4-H"', 640, True, 6]] # 0: frozen+last-6 ViT-H blocks -> C=640
+
+head:
+  - [-1, 1, SharedLoopBlock, [640, 2, 4, 10, True, 768]] # 1: C=640, K=2, max_steps=4, 10 heads, SemFB (768-d)
+  - [-1, 1, OpenCodaHead, [nc, 640, 16, "text", 768, True, True]] # 2: 768-d + RepRTA + Box Shortcut

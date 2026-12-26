@@ -1,0 +1,13 @@
+# YOLO-Master-Loop-X-v10-768d (Track B XLarge: MobileCLIP2-S3 + C=320 + max_steps=4 + 768-d V3-SemFB + Box Shortcut)
+# Aligned to Ultra-v10 / Hyper-RADIOv4 768-d MobileCLIP2-S4 hypersphere for top-down RDD distillation.
+
+nc: 365
+scales:
+  x: [1.0, 1.0, 1024]
+
+backbone:
+  - [-1, 1, MobileCLIP2Backbone, ["fastvit_mci3", 320, "mobileclip2_s3"]] # 0: MobileCLIP2-S3 -> C=320
+
+head:
+  - [-1, 1, SharedLoopBlock, [320, 2, 4, 4, True, 768]] # 1: C=320, K=2, max_steps=4, 4 heads, 768-d V3-SemFB
+  - [-1, 1, OpenCodaHead, [nc, 320, 16, "text", 768, True, True]] # 2: 768-d + RepRTA + Box Shortcut

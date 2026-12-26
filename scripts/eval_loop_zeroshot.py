@@ -290,7 +290,32 @@ def main() -> None:
     parser.add_argument("--conf-thresh", type=float, default=0.001)
     parser.add_argument("--iou-thresh", type=float, default=0.65)
     parser.add_argument("--max-det", type=int, default=300)
+    parser.add_argument(
+        "--max-nms",
+        type=int,
+        default=30000,
+        help="Pre-NMS top-K candidates (default 30000, aligned with YOLOE/Ultralytics).",
+    )
+    parser.add_argument(
+        "--amp-dtype",
+        type=str,
+        default="fp16",
+        choices=["fp16", "fp32", "bf16"],
+        help="Inference autocast dtype (default fp16; box decoding is always FP32).",
+    )
     parser.add_argument("--score-mode", type=str, default="obj_cls", choices=["obj_cls", "cls", "obj_sqrt_cls"])
+    parser.add_argument(
+        "--eval-tau-scale",
+        type=float,
+        default=1.0,
+        help="Optional post-hoc logit temperature multiplier for zero-training calibration (e.g. 0.85).",
+    )
+    parser.add_argument(
+        "--eval-bias-shift",
+        type=float,
+        default=0.0,
+        help="Optional post-hoc logit bias shift for zero-training calibration (e.g. +0.5).",
+    )
     parser.add_argument("--no-ema", action="store_true")
     parser.add_argument(
         "--lvis-minival",
@@ -303,6 +328,27 @@ def main() -> None:
         help="Use Fixed AP protocol (top-10,000 detections per category globally, default max_det=1000/img).",
     )
     parser.add_argument("--max-images", type=int, default=0, help="Optional subset limit for quick smoke checks.")
+    parser.add_argument("--backbone-molora", action="store_true", help="Wrap MobileCLIP2 backbone Stage 3-4 with MoLoRA before loading checkpoint.")
+    parser.add_argument("--molora-rank", type=int, default=8)
+    parser.add_argument("--molora-experts", type=int, default=4)
+    parser.add_argument("--molora-top-k", type=int, default=2)
+    parser.add_argument("--molora-router", type=str, default="linear", choices=["linear", "spatial", "hybrid"])
+    parser.add_argument(
+        "--scale-damp",
+        type=str,
+        default="",
+        help="Optional Ultra-v9 per-scale residual damping for step>=1, e.g. '0.25,0.65,1.0'.",
+    )
+    parser.add_argument(
+        "--p5-broadcast",
+        action="store_true",
+        help="Enable Ultra-v9 zero-init P5 global context broadcast (auto-enabled if present in checkpoint).",
+    )
+    parser.add_argument(
+        "--nms-free",
+        action="store_true",
+        help="End-to-end NMS-Free decoding: skip batched_nms and emit direct top-K detections.",
+    )
     parser.add_argument("--save-json", type=Path, default=None)
     args = parser.parse_args()
     if args.fixed_ap and args.max_det == 300:
@@ -322,8 +368,58 @@ def main() -> None:
     src_nc = int(sd[proto_keys[0]].shape[0]) if proto_keys else 365
 
     model = LoopDetectionModel(args.cfg, nc=src_nc, verbose=False).to(device)
-    model.load_state_dict(sd, strict=True)
+    has_p5_bcast = args.p5_broadcast or any(".p5_ctx_to_p4." in k or ".p5_ctx_to_p3." in k for k in sd)
+    if has_p5_bcast or args.scale_damp:
+        lb = model.get_loop_block()
+        if lb is not None:
+            if has_p5_bcast and getattr(lb, "p5_ctx_to_p4", None) is None:
+                c_lb = int(lb.channels)
+                lb.use_p5_broadcast = True
+                lb.p5_ctx_to_p4 = torch.nn.Conv2d(c_lb, c_lb, 1, bias=True).to(device)
+                lb.p5_ctx_to_p3 = torch.nn.Conv2d(c_lb, c_lb, 1, bias=True).to(device)
+                torch.nn.init.zeros_(lb.p5_ctx_to_p4.weight)
+                torch.nn.init.zeros_(lb.p5_ctx_to_p4.bias)
+                torch.nn.init.zeros_(lb.p5_ctx_to_p3.weight)
+                torch.nn.init.zeros_(lb.p5_ctx_to_p3.bias)
+                print(f"[Ultra-v9 Eval] Enabled p5_broadcast (channels={c_lb})", flush=True)
+            if args.scale_damp:
+                damp_vals = tuple(float(x.strip()) for x in args.scale_damp.split(",") if x.strip())
+                if len(damp_vals) != 3:
+                    raise ValueError(f"--scale-damp must have 3 comma-separated floats, got {args.scale_damp!r}")
+                lb.scale_damp = damp_vals
+                print(f"[Ultra-v9 Eval] Set scale_damp={damp_vals}", flush=True)
+    if args.backbone_molora or any(".experts." in k or ".router." in k for k in sd if ".backbone." in k):
+        from ultralytics.nn.peft.molora import MoLoRAConfig, get_peft_molora_model
+
+        bb = model.model[0].backbone
+        target_names = [
+            n
+            for n, m in bb.named_modules()
+            if (
+                ("stages_2" in n or "stages_3" in n)
+                and any(tok in n for tok in (".mlp.fc1", ".mlp.fc2"))
+                and isinstance(m, torch.nn.Conv2d)
+                and m.groups == 1
+            )
+        ]
+        molora_cfg = MoLoRAConfig(
+            r=int(args.molora_rank),
+            alpha=float(args.molora_rank * 2),
+            num_experts=int(args.molora_experts),
+            top_k=min(int(args.molora_top_k), int(args.molora_experts)),
+            router_type=str(args.molora_router),
+            target_modules=target_names,
+            balance_loss_coef=0.01,
+        )
+        get_peft_molora_model(bb, molora_cfg)
+        model.to(device)
+    missing, unexpected = model.load_state_dict(sd, strict=False)
+    allowed_zero_init = (".fb_convs.", ".fb_sem_proj.", ".fb_sem_convs.", ".alpha_geo.", ".text_adapter")
+    bad_missing = [k for k in missing if not any(tag in k for tag in allowed_zero_init)]
+    if bad_missing or unexpected:
+        raise RuntimeError(f"State dict mismatch! missing={bad_missing[:10]}, unexpected={unexpected[:10]}")
     model.model[-1].set_text_prototypes(text_emb.to(device))
+    model.model[-1].fuse_text_adapter()
     model.set_loop_steps(args.num_steps)
     model.eval()
 
@@ -350,14 +446,25 @@ def main() -> None:
     drift_sum, de_sum, n_batches = 0.0, 0.0, 0
     t0 = time.time()
 
+    amp_map = {"fp16": torch.float16, "bf16": torch.bfloat16, "fp32": None}
+    amp_dtype = amp_map[args.amp_dtype]
+    use_amp = device.type == "cuda" and amp_dtype is not None
+
     with torch.no_grad():
         for batch in loader:
             imgs = batch["img"].to(device, non_blocking=True).float() / 255.0
-            with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")):
+            with torch.amp.autocast(
+                device_type=device.type,
+                dtype=(amp_dtype if amp_dtype is not None else torch.float32),
+                enabled=use_amp,
+            ):
                 out = model(imgs)
 
             dbox_xyxy = xywh2xyxy(out["dbox"].float().transpose(1, 2))  # [B, N, 4]
-            cls_probs = torch.sigmoid(out["sim_last"].float())  # [B, N, Nc]
+            logits = out["sim_last"].float()
+            if args.eval_tau_scale != 1.0 or args.eval_bias_shift != 0.0:
+                logits = logits * float(args.eval_tau_scale) + float(args.eval_bias_shift)
+            cls_probs = torch.sigmoid(logits)  # [B, N, Nc]
             obj_k = out["obj_last"].float().unsqueeze(-1)  # [B, N, 1]
 
             if args.score_mode == "obj_cls":
@@ -376,9 +483,13 @@ def main() -> None:
                 sc_i = scores[i]  # [N, Nc]
                 bx_i = dbox_xyxy[i]  # [N, 4]
 
-                # Top-K multi-label selection before class-aware batched NMS (fast even for Nc=1203)
+                # Top-K multi-label selection (NMS-Free skips batched_nms completely for end-to-end latency)
                 flat = sc_i.reshape(-1)
-                k_pre = min(3000, flat.numel())
+                eff_max_det = max(int(args.max_det), 1000) if args.fixed_ap else int(args.max_det)
+                if args.nms_free:
+                    k_pre = min(eff_max_det, flat.numel())
+                else:
+                    k_pre = min(max(int(args.max_nms), eff_max_det * 5), flat.numel())
                 top_vals, top_idx = torch.topk(flat, k=k_pre)
                 keep_mask = top_vals >= args.conf_thresh
                 if not keep_mask.any():
@@ -390,8 +501,11 @@ def main() -> None:
                 cls_idx = top_idx % nc_target
                 cand_boxes = bx_i[anc_idx]
 
-                keep = torchvision.ops.batched_nms(cand_boxes, top_vals, cls_idx, args.iou_thresh)
-                keep = keep[: args.max_det]
+                if args.nms_free:
+                    keep = torch.arange(cand_boxes.shape[0], device=cand_boxes.device)
+                else:
+                    keep = torchvision.ops.batched_nms(cand_boxes, top_vals, cls_idx, args.iou_thresh)
+                    keep = keep[:eff_max_det]
 
                 final_boxes = cand_boxes[keep].cpu().numpy()
                 final_scores = top_vals[keep].cpu().numpy()
@@ -431,6 +545,7 @@ def main() -> None:
         "dataset": args.dataset,
         "num_steps": args.num_steps,
         "score_mode": args.score_mode,
+        "nms_free": bool(args.nms_free),
         "num_images": len(images),
         "num_detections": len(detections),
         "elapsed_s": round(elapsed, 2),

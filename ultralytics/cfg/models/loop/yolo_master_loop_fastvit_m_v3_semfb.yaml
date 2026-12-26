@@ -1,0 +1,13 @@
+# YOLO-Master-Loop-M-FastViT-S2-V3-SemFB (M-tier: MobileCLIP2-S2 VL Backbone + V3-SemFB + Zero-Overhead RepRTA)
+# Targets YOLOE-11m (33.0%) / YOLOE-26m (35.4%) LVIS minival Fixed AP on aligned O365v1 + GoldG (45,216 phrases).
+
+nc: 365
+scales:
+  m: [1.0, 1.0, 1024]
+
+backbone:
+  - [-1, 1, MobileCLIP2Backbone, ["fastvit_mci2", 256, "mobileclip2_s2"]] # 0: MobileCLIP2-S2 [P3/8, P4/16, P5/32]
+
+head:
+  - [-1, 1, SharedLoopBlock, [256, 2, 2, 4, True, 512]] # 1: C=256, K=2, V3-SemFB predictive-coding alignment residual
+  - [-1, 1, OpenCodaHead, [nc, 256, 16, "text", 512, True]] # 2: MobileCLIP2-B + Zero-Overhead RepRTA

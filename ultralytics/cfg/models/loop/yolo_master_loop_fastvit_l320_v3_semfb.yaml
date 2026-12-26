@@ -1,0 +1,13 @@
+# YOLO-Master-Loop-L320-FastViT-S2-V3-SemFB (Wide L-tier: MobileCLIP2-S2 + Wide C=320 V3-SemFB + RepRTA)
+# Eliminates the C=256 narrow-neck bottleneck on L-tier (~42M params, smaller than YOLOE-v8l 43.5M / YOLO-Worldv2-L 43.7M).
+
+nc: 365
+scales:
+  l: [1.0, 1.0, 1024]
+
+backbone:
+  - [-1, 1, MobileCLIP2Backbone, ["fastvit_mci2", 320, "mobileclip2_s2"]] # 0: MobileCLIP2-S2 -> unified C=320
+
+head:
+  - [-1, 1, SharedLoopBlock, [320, 2, 2, 4, True, 512]] # 1: Wide C=320, K=2, V3-SemFB
+  - [-1, 1, OpenCodaHead, [nc, 320, 16, "text", 512, True]] # 2: Wide C=320 -> 512 MobileCLIP2-B + Zero-Overhead RepRTA
